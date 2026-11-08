@@ -636,6 +636,59 @@ struct DenseLayer {
         }
         return dx;
     }
+
+    vector<float> grad_W_acc, grad_b_acc;
+
+    void zero_grad() {
+        grad_W_acc.assign(W.size(), 0.f);
+        grad_b_acc.assign(out_dim, 0.f);
+    }
+
+    vector<float> backward_accum(const vector<float>& grad_out, bool relu) {
+        if (grad_W_acc.size() != W.size()) grad_W_acc.assign(W.size(), 0.f);
+        if ((int)grad_b_acc.size() != out_dim) grad_b_acc.assign(out_dim, 0.f);
+        vector<float> dz(out_dim);
+        for (int o = 0; o < out_dim; o++) {
+            float g = grad_out[o];
+            if (relu) g *= (last_z[o] > 0.f) ? 1.f : 0.f;
+            dz[o] = g;
+        }
+        vector<float> dx(in_dim, 0.f);
+        for (int o = 0; o < out_dim; o++) {
+            float g = dz[o];
+            const float* wr = &W[(size_t)o * in_dim];
+            for (int i = 0; i < in_dim; i++) {
+                dx[i] += wr[i] * g;
+                grad_W_acc[(size_t)o * in_dim + i] += g * last_input[i];
+            }
+            grad_b_acc[o] += g;
+        }
+        return dx;
+    }
+
+    void apply_adam_accumulated(int n_samples, float lr, float beta1, float beta2, float eps,
+                                 float bc1, float bc2, float ewc_lambda = 0.f) {
+        if (n_samples <= 0) return;
+        float inv_n = 1.f / (float)n_samples;
+        bool do_ewc = ewc_lambda > 0.f && has_anchor;
+        for (int o = 0; o < out_dim; o++) {
+            for (int i = 0; i < in_dim; i++) {
+                size_t idx = (size_t)o * in_dim + i;
+                float gw = grad_W_acc[idx] * inv_n;
+                if (do_ewc) gw += ewc_lambda * W_fisher[idx] * (W[idx] - W_star[idx]);
+                mW[idx] = beta1 * mW[idx] + (1.f-beta1) * gw;
+                vW[idx] = beta2 * vW[idx] + (1.f-beta2) * gw * gw;
+                float mhat = mW[idx] * bc1, vhat = vW[idx] * bc2;
+                W[idx] -= lr * mhat / (sqrtf(vhat) + eps);
+            }
+            float gb = grad_b_acc[o] * inv_n;
+            if (do_ewc) gb += ewc_lambda * b_fisher[o] * (b[o] - b_star[o]);
+            mb[o] = beta1 * mb[o] + (1.f-beta1) * gb;
+            vb[o] = beta2 * vb[o] + (1.f-beta2) * gb * gb;
+            float mhat = mb[o] * bc1, vhat = vb[o] * bc2;
+            b[o] -= lr * mhat / (sqrtf(vhat) + eps);
+        }
+    }
 };
 
 struct Transition; // khai báo trước — định nghĩa đầy đủ ở §3, QNetwork::ewc_consolidate cần dùng
@@ -676,6 +729,10 @@ struct QNetwork {
         auto d1 = l2.backward(d2, true, lr, beta1, beta2, eps, bc1, bc2, lam);
         l1.backward(d1, true, lr, beta1, beta2, eps, bc1, bc2, lam);
     }
+
+    // train_batch: định nghĩa ngoài lớp sau struct Transition (cần kiểu đầy đủ)
+    void train_batch(const vector<Transition>& minibatch, float gamma,
+                     QNetwork& target_net, float lr);
 
     void copy_from(const QNetwork& src) {
         l1.W = src.l1.W; l1.b = src.l1.b;
@@ -791,6 +848,7 @@ struct Transition {
     int a;
     float r;
     bool done;
+    bool truncated = false; // true nếu kết thúc do timeout (max_steps), cần bootstrap
 };
 
 struct ReplayBuffer {
@@ -840,6 +898,36 @@ void QNetwork::ewc_consolidate(const vector<Transition>& elite_samples, QNetwork
     float n = (float)elite_samples.size();
     l1.ewc_finalize(n); l2.ewc_finalize(n); l3.ewc_finalize(n);
     ewc_enabled = !elite_samples.empty();
+}
+
+// train_batch: định nghĩa ngoài lớp — cần Transition đầy đủ.
+// Cộng dồn gradient qua tất cả mẫu, chia cho batch size, thực hiện MỘT bước Adam.
+void QNetwork::train_batch(const vector<Transition>& minibatch, float gamma,
+                            QNetwork& target_net, float lr) {
+    if (minibatch.empty()) return;
+    adam_t++;
+    const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
+    float bc1 = 1.f/(1.f-powf(beta1,(float)adam_t));
+    float bc2 = 1.f/(1.f-powf(beta2,(float)adam_t));
+    float lam = ewc_enabled ? ewc_lambda : 0.f;
+    l1.zero_grad(); l2.zero_grad(); l3.zero_grad();
+    for (const auto& tr : minibatch) {
+        vector<float> s2(tr.s2.begin(), tr.s2.end());
+        vector<float> q_next = target_net.forward(s2);
+        float max_q_next = *max_element(q_next.begin(), q_next.end());
+        float target_val = tr.r + ((tr.done && !tr.truncated) ? 0.f : gamma * max_q_next);
+        vector<float> s(tr.s.begin(), tr.s.end());
+        vector<float> q = forward(s);
+        vector<float> grad_out(q.size(), 0.f);
+        grad_out[tr.a] = 2.f * (q[tr.a] - target_val);
+        auto d2 = l3.backward_accum(grad_out, false);
+        auto d1 = l2.backward_accum(d2, true);
+        l1.backward_accum(d1, true);
+    }
+    int n = (int)minibatch.size();
+    l1.apply_adam_accumulated(n, lr, beta1, beta2, eps, bc1, bc2, lam);
+    l2.apply_adam_accumulated(n, lr, beta1, beta2, eps, bc1, bc2, lam);
+    l3.apply_adam_accumulated(n, lr, beta1, beta2, eps, bc1, bc2, lam);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1231,14 +1319,7 @@ void mode_train(int argc, char** argv) {
                 global_step++;
                 if (replay.size() >= (size_t)max(batch, 200) && global_step % train_every == 0) {
                     auto mb = replay.sample(batch);
-                    for (auto& tr : mb) {
-                        vector<float> s2(tr.s2.begin(), tr.s2.end());
-                        vector<float> q_next = target_net.forward(s2);
-                        float max_q_next = *max_element(q_next.begin(), q_next.end());
-                        float target = tr.r + (tr.done ? 0.f : gamma * max_q_next);
-                        vector<float> s(tr.s.begin(), tr.s.end());
-                        policy_net.train_step(s, tr.a, target, lr);
-                    }
+                    policy_net.train_batch(mb, gamma, target_net, lr);
                 }
                 if (global_step % target_sync == 0) target_net.copy_from(policy_net);
 
@@ -1401,15 +1482,13 @@ void mode_finetune(int argc, char** argv) {
 
     mt19937 shuf_rng(999);
     int global_step = 0;
+    int ft_batch = get_arg_i(argc, argv, "batch", 32);
     for (int ep = 0; ep < epochs; ep++) {
         shuffle(data.begin(), data.end(), shuf_rng);
-        for (auto& tr : data) {
-            vector<float> s2(tr.s2.begin(), tr.s2.end());
-            vector<float> q_next = target_net.forward(s2);
-            float max_q_next = *max_element(q_next.begin(), q_next.end());
-            float target = tr.r + (tr.done ? 0.f : gamma * max_q_next);
-            vector<float> s(tr.s.begin(), tr.s.end());
-            policy_net.train_step(s, tr.a, target, lr);
+        for (size_t start = 0; start < data.size(); start += ft_batch) {
+            size_t end = min(start + (size_t)ft_batch, data.size());
+            vector<Transition> mb(data.begin() + start, data.begin() + end);
+            policy_net.train_batch(mb, gamma, target_net, lr);
             global_step++;
             if (global_step % 200 == 0) target_net.copy_from(policy_net);
         }
