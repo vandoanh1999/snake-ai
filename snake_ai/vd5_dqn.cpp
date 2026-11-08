@@ -1312,8 +1312,10 @@ void mode_train(int argc, char** argv) {
 
                 auto next_state = died[i] ? state_before[i] : env.encode_state_for(i); // done=true -> s2 không dùng để bootstrap
 
+                bool is_truncated = done_i && !died[i] && (env.steps_taken >= max_steps);
                 Transition t;
                 t.s = state_before[i]; t.s2 = next_state; t.a = actions[i]; t.r = reward; t.done = done_i;
+                t.truncated = is_truncated;
                 replay.push(t);
 
                 global_step++;
