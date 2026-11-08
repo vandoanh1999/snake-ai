@@ -1459,7 +1459,7 @@ void mode_duel(int argc, char** argv) {
     }
     string opp_path = argv[2];
     string chal_path = argv[3];
-    int episodes  = get_arg_i(argc, argv, "episodes", 40);
+    int episodes  = get_arg_i(argc, argv, "episodes", 200);
     int board     = get_arg_i(argc, argv, "board", 20);
     int hidden    = get_arg_i(argc, argv, "hidden", 32);
     int split     = get_arg_i(argc, argv, "split", 6);
@@ -1576,6 +1576,14 @@ void mode_duel(int argc, char** argv) {
     // Dòng này BẮT BUỘC giữ đúng định dạng — league_trainer.py parse bằng
     // regex CHALLENGER_WINRATE=([\d.]+) (xem _WINRATE_RE).
     cout << "CHALLENGER_WINRATE=" << winrate << "\n";
+    // Wilson 95% lower bound (z=1.96)
+    int n_ep = max(1, episodes);
+    double z = 1.96, phat = winrate, z2 = z*z;
+    double num = phat + z2/(2*n_ep) - z*sqrt(phat*(1-phat)/n_ep + z2/(4.0*n_ep*n_ep));
+    double den = 1 + z2/n_ep;
+    double wilson_lo = num / den;
+    cout << "CHALLENGER_WILSON_LO=" << fixed << setprecision(4) << wilson_lo << "\n";
+    cout << "PROMOTE=" << (wilson_lo > 0.5 ? 1 : 0) << "\n";
 }
 
 // ════════════════════════════════════════════════════════════════════════════
