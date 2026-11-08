@@ -1643,6 +1643,63 @@ void run_eval_policy(const string& name, int episodes, int board, int max_steps,
          << "  ep>=len20=" << wins_over_20 << "/" << episodes << "\n";
 }
 
+// run_eval_policy_multi: eval với n_learners > 1 (multi-agent loop khớp quick_eval)
+void run_eval_policy_multi(const string& name, int episodes, int board, int max_steps,
+                            uint32_t seed, int n_learners,
+                            function<int(SnakeEnv&, int, mt19937&)> pick_for_agent) {
+    n_learners = max(1, min(n_learners, N_AGENTS));
+    double total_reward = 0, total_len = 0;
+    int wins_over_20 = 0;
+    mt19937 rng(seed);
+    for (int ep = 0; ep < episodes; ep++) {
+        SnakeEnv e(board, max_steps, seed + ep + 1);
+        array<double, N_AGENTS> ep_r{};
+        array<bool, N_AGENTS> alive_l{};
+        array<int, N_AGENTS> last_len_l{};
+        for (int i = 0; i < n_learners; i++) { alive_l[i] = true; last_len_l[i] = 3; }
+        while (true) {
+            bool any = false;
+            for (int i = 0; i < n_learners; i++)
+                if (alive_l[i] && !e.snakes[i].empty()) any = true;
+            if (!any || e.steps_taken >= max_steps) break;
+            array<int, N_AGENTS> actions{};
+            array<int, N_AGENTS> dist_b{}, space_b{};
+            for (int i = 0; i < N_AGENTS; i++) {
+                if (e.snakes[i].empty()) { actions[i] = -1; continue; }
+                if (i < n_learners) {
+                    Pos hd = e.snakes[i].front();
+                    Pos fd = e.nearest_food(hd);
+                    dist_b[i]  = abs(fd.r-hd.r)+abs(fd.c-hd.c);
+                    space_b[i] = e.flood_fill_for(i, hd);
+                    actions[i] = pick_for_agent(e, i, rng);
+                } else {
+                    actions[i] = e.heuristic_move(i);
+                }
+            }
+            array<bool, N_AGENTS> ate{}, died{};
+            array<int, N_AGENTS> killer{};
+            e.step_all(actions, ate, died, killer);
+            for (int i = 0; i < n_learners; i++) {
+                if (!alive_l[i]) continue;
+                bool done_i;
+                float r = reward_for_agent(e, i, dist_b[i], space_b[i], ate, died, killer, done_i);
+                ep_r[i] += r;
+                if (!died[i]) last_len_l[i] = (int)e.snakes[i].size();
+                if (done_i) alive_l[i] = false;
+            }
+        }
+        double avg_r = 0, avg_l = 0;
+        for (int i = 0; i < n_learners; i++) { avg_r += ep_r[i]; avg_l += last_len_l[i]; }
+        avg_r /= n_learners; avg_l /= n_learners;
+        total_reward += avg_r; total_len += avg_l;
+        if (avg_l >= 20) wins_over_20++;
+    }
+    cout << setw(18) << left << name
+         << "avg_reward=" << setw(10) << right << fixed << setprecision(2) << (total_reward/episodes)
+         << "  avg_length=" << setw(8) << (total_len/episodes)
+         << "  ep>=len20=" << wins_over_20 << "/" << episodes << "\n";
+}
+
 void mode_eval(int argc, char** argv) {
     if (argc < 3) {
         cerr << "usage: vd5_dqn eval <model.bin> [--episodes=200] [--board=20]\n";
@@ -1659,21 +1716,54 @@ void mode_eval(int argc, char** argv) {
     QNetwork net(STATE_DIM, hidden, N_ACTIONS, rng0);
     if (!net.load_auto(model_path, hidden)) { cerr << "không load được model: " << model_path << "\n"; return; }
 
-    cout << "== EVAL (arena-parity, 12 agents) == episodes=" << episodes << " board=" << board << "\n";
+    int n_learners = get_arg_i(argc, argv, "n_learners", 6);
+    n_learners = max(1, min(n_learners, N_AGENTS));
+    cout << "== EVAL (arena-parity, 12 agents, n_learners=" << n_learners
+         << ") == episodes=" << episodes << " board=" << board << "\n";
     cout << "(so sánh trên cùng seed range để công bằng)\n\n";
 
-    run_eval_policy("random", episodes, board, max_steps, seed,
-        [](SnakeEnv& e, mt19937& r) { return policy_random(e, r); });
-
-    run_eval_policy("greedy_floodfill", episodes, board, max_steps, seed,
-        [](SnakeEnv& e, mt19937&) { return policy_greedy_flood(e); });
-
-    run_eval_policy("dqn", episodes, board, max_steps, seed,
-        [&](SnakeEnv& e, mt19937&) {
-            auto s = e.encode_state();
-            auto safe = e.safe_actions();
-            return policy_dqn(net, s, safe);
-        });
+    if (n_learners == 1) {
+        run_eval_policy("random", episodes, board, max_steps, seed,
+            [](SnakeEnv& e, mt19937& r) { return policy_random(e, r); });
+        run_eval_policy("greedy_floodfill", episodes, board, max_steps, seed,
+            [](SnakeEnv& e, mt19937&) { return policy_greedy_flood(e); });
+        run_eval_policy("dqn", episodes, board, max_steps, seed,
+            [&](SnakeEnv& e, mt19937&) {
+                auto s = e.encode_state();
+                auto safe = e.safe_actions();
+                return policy_dqn(net, s, safe);
+            });
+    } else {
+        run_eval_policy_multi("random", episodes, board, max_steps, seed, n_learners,
+            [](SnakeEnv& e, int i, mt19937& r) {
+                auto safe = e.safe_actions_for(i);
+                if (safe.empty()) return 0;
+                uniform_int_distribution<int> d(0,(int)safe.size()-1);
+                return safe[d(r)];
+            });
+        run_eval_policy_multi("greedy_floodfill", episodes, board, max_steps, seed, n_learners,
+            [](SnakeEnv& e, int i, mt19937&) {
+                auto safe = e.safe_actions_for(i);
+                if (safe.empty()) return 0;
+                Pos hd = e.snakes[i].front();
+                int best_a = safe[0]; float best_s = -1e9f;
+                for (int a : safe) {
+                    Pos nx{hd.r+DELTA[a].r, hd.c+DELTA[a].c};
+                    int sp = e.flood_fill_for(i, nx);
+                    Pos fd = e.nearest_food(hd);
+                    float dist = fabs(float(fd.r-nx.r))+fabs(float(fd.c-nx.c));
+                    float score = sp*2.f - dist;
+                    if (score > best_s) { best_s = score; best_a = a; }
+                }
+                return best_a;
+            });
+        run_eval_policy_multi("dqn", episodes, board, max_steps, seed, n_learners,
+            [&](SnakeEnv& e, int i, mt19937&) {
+                auto s = e.encode_state_for(i);
+                auto safe = e.safe_actions_for(i);
+                return policy_dqn(net, s, safe);
+            });
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
