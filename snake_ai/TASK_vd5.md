@@ -29,47 +29,55 @@
 
 ## VIỆC 2 — `load()` tự đọc kích thước layer
 
+**VIỆC 2: XONG — equiv_test 0 khác biệt. Commit cdf5b7e.**
+
 - Thêm `QNetwork::load_auto(path)`: đọc `in_dim`/`out_dim` của từng layer từ file trước, dựng mạng
   đúng kích thước, **sau đó** nạp trọng số.
 - Dùng `load_auto` trong: `infer`, `eval`, `finetune`, `duel`, C-API (`dqn_create`).
 - Nếu `--hidden` truyền vào không khớp kích thước trong file: **cảnh báo** và dùng kích thước trong file.
+- mode_finetune: `target_net` dùng `policy_net.l1.out_dim` thay vì `hidden` CLI.
 
 ---
 
 ## VIỆC 3 — Thống kê duel chặt hơn
 
+**VIỆC 3: XONG — Commit 9c11501.**
+
 - Đổi mặc định `--episodes=200` (cũ: 40).
 - Giữ **nguyên** dòng `CHALLENGER_WINRATE=<giá trị>`.
 - Thêm dòng `CHALLENGER_WILSON_LO=<Wilson 95% lower bound>`.
 - Thêm dòng `PROMOTE=1` nếu Wilson lower bound > 0.5, ngược lại `PROMOTE=0`.
-- Công thức Wilson score (95%, z=1.96):
-
-  ```
-  (p̂ + z²/2n − z·√(p̂(1−p̂)/n + z²/4n²)) / (1 + z²/n)
-  ```
 
 ---
 
 ## VIỆC 4 — Eval đúng kịch bản triển khai
 
+**VIỆC 4: XONG — Commit 8c15716.**
+
+- Thêm hàm `run_eval_policy_multi` trước `mode_eval`.
 - Thêm `--n_learners` vào `eval` (mặc định 6).
-- Khi `--n_learners > 1`: vòng đa tác nhân cho cả 3 policy (random, greedy_floodfill, dqn) với cùng N.
+- Khi `--n_learners > 1`: dùng `run_eval_policy_multi` cho cả 3 policy.
 - Giữ chế độ cũ khi `--n_learners=1`.
 
 ---
 
 ## VIỆC 5 — Cập nhật theo batch
 
-- Thêm `train_batch(minibatch)`: cộng dồn gradient qua **tất cả** mẫu, chia cho batch size, cộng
-  EWC penalty **một lần**, rồi thực hiện **một** bước Adam (`adam_t` tăng 1 mỗi batch).
-- Dùng cho cả `mode_train` lẫn `mode_finetune`.
-- Sau khi xong: thử `lr ∈ {1e-3, 3e-4}`, báo cáo cả hai.
+**VIỆC 5: XONG — Commit b465eb7.**
+
+- Thêm `zero_grad/backward_accum/apply_adam_accumulated` vào `DenseLayer`.
+- Thêm `train_batch(minibatch, gamma, target_net, lr)` vào `QNetwork` (định nghĩa ngoài lớp).
+- Thêm `bool truncated = false` vào `Transition`.
+- `mode_train`: thay loop `train_step` × batch_size → 1 lần `train_batch`.
+- `mode_finetune`: thay loop per-sample → loop mini-batch với `--batch=32`.
 
 ---
 
-## VIỆC 6 — Timeout: kiểm tra trước khi sửa
+## VIỆC 6 — Timeout: bootstrap cho truncated transitions
 
-- Mở `battle_final.py`, tìm độ dài game thực tế và cách dùng `REWARD_SURVIVE`.
-- Nếu `max_steps` khớp → kết thúc thật → giữ `done=True`.
-- Nếu bị cắt sớm trong huấn luyện → tách `terminated`/`truncated`; dùng bootstrap:
-  `target = r + γ·max Q(s2)` cho bước bị truncated (không cộng terminal = 0).
+**VIỆC 6: XONG — Commit b873795.**
+
+- Training `max_steps=1200` < battle `MAX_STEPS=3000` → episode kết thúc vì timeout là truncated.
+- `is_truncated = done_i && !died[i] && steps_taken >= max_steps`.
+- `train_batch`: target = `r + γ·max_q` khi truncated (bootstrap thay vì 0).
+- CSV finetune: không có trường truncated → default `false` (OK).
