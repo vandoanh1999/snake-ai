@@ -382,7 +382,7 @@ struct FlashLoRA {
     // Snapshot for weight drift measurement (§ benchmark)
     std::vector<float> A_snap, B_snap;
 
-    FlashLoRA() = default;
+    FlashLoRA() = delete;
 
     FlashLoRA(int in, int out, int rank, float alpha, unsigned seed)
         : in_d(in), out_d(out), r(rank), scale(alpha / rank),
@@ -1862,7 +1862,266 @@ void part5(Transformer& model, const Tasks& tasks, const TrainConfig& tcfg) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// §13  MAIN
+// §13  EWC BASELINE + PURE LORA + MULTI-SEED
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct EWCState {
+    // Fisher information and theta* for lora_q and lora_v per layer
+    std::vector<std::vector<float>> fisher_A_q, fisher_B_q;  // [layers][params]
+    std::vector<std::vector<float>> fisher_A_v, fisher_B_v;
+    std::vector<std::vector<float>> theta_star_A_q, theta_star_B_q;
+    std::vector<std::vector<float>> theta_star_A_v, theta_star_B_v;
+};
+
+static void compute_fisher(EWCState& ewc, Transformer& model,
+                            const Tasks& tasks, int n_samples = 100) {
+    int L = model.cfg.layers;
+    ewc.fisher_A_q.assign(L, {});
+    ewc.fisher_B_q.assign(L, {});
+    ewc.fisher_A_v.assign(L, {});
+    ewc.fisher_B_v.assign(L, {});
+    ewc.theta_star_A_q.resize(L);
+    ewc.theta_star_B_q.resize(L);
+    ewc.theta_star_A_v.resize(L);
+    ewc.theta_star_B_v.resize(L);
+
+    for (int l = 0; l < L; l++) {
+        int sA = (int)model.blocks[l].lora_q.A.size();
+        int sB = (int)model.blocks[l].lora_q.B.size();
+        ewc.fisher_A_q[l].assign(sA, 0.f);
+        ewc.fisher_B_q[l].assign(sB, 0.f);
+        ewc.fisher_A_v[l].assign(sA, 0.f);
+        ewc.fisher_B_v[l].assign(sB, 0.f);
+        ewc.theta_star_A_q[l] = model.blocks[l].lora_q.A;
+        ewc.theta_star_B_q[l] = model.blocks[l].lora_q.B;
+        ewc.theta_star_A_v[l] = model.blocks[l].lora_v.A;
+        ewc.theta_star_B_v[l] = model.blocks[l].lora_v.B;
+    }
+
+    for (int s = 0; s < n_samples; s++) {
+        auto toks = tasks.gen_A(s + 5000);
+        auto fwd  = model.forward(toks, true);
+        auto [loss, d_h] = model.loss_and_grad(fwd, toks);
+        // Zero accumulators
+        for (auto& blk : model.blocks) {
+            std::fill(blk.lora_q.gA.begin(), blk.lora_q.gA.end(), 0.f);
+            std::fill(blk.lora_q.gB.begin(), blk.lora_q.gB.end(), 0.f);
+            std::fill(blk.lora_v.gA.begin(), blk.lora_v.gA.end(), 0.f);
+            std::fill(blk.lora_v.gB.begin(), blk.lora_v.gB.end(), 0.f);
+            blk.lora_q.n_acc = 0;
+            blk.lora_v.n_acc = 0;
+        }
+        model.backward(fwd, d_h, toks, false, true);
+        // Accumulate squared gradients
+        for (int l = 0; l < L; l++) {
+            auto& bk = model.blocks[l];
+            for (int i = 0; i < (int)ewc.fisher_A_q[l].size(); i++)
+                ewc.fisher_A_q[l][i] += bk.lora_q.gA[i] * bk.lora_q.gA[i];
+            for (int i = 0; i < (int)ewc.fisher_B_q[l].size(); i++)
+                ewc.fisher_B_q[l][i] += bk.lora_q.gB[i] * bk.lora_q.gB[i];
+            for (int i = 0; i < (int)ewc.fisher_A_v[l].size(); i++)
+                ewc.fisher_A_v[l][i] += bk.lora_v.gA[i] * bk.lora_v.gA[i];
+            for (int i = 0; i < (int)ewc.fisher_B_v[l].size(); i++)
+                ewc.fisher_B_v[l][i] += bk.lora_v.gB[i] * bk.lora_v.gB[i];
+        }
+    }
+    float scale = 1.f / n_samples;
+    for (int l = 0; l < L; l++) {
+        for (auto& v : ewc.fisher_A_q[l]) v *= scale;
+        for (auto& v : ewc.fisher_B_q[l]) v *= scale;
+        for (auto& v : ewc.fisher_A_v[l]) v *= scale;
+        for (auto& v : ewc.fisher_B_v[l]) v *= scale;
+    }
+}
+
+static void ewc_adapt_step(Transformer& model, const EWCState& ewc,
+                            const std::vector<int>& toks,
+                            const TrainConfig& tc, float lambda = 1.0f) {
+    auto fwd = model.forward(toks, true);
+    auto [loss, d_h] = model.loss_and_grad(fwd, toks);
+    model.backward(fwd, d_h, toks, false, true);
+
+    // Add EWC penalty gradient: 2 * lambda * F_i * (theta_i - theta_i*)
+    int L = model.cfg.layers;
+    for (int l = 0; l < L; l++) {
+        auto& bk = model.blocks[l];
+        int sA = (int)ewc.fisher_A_q[l].size();
+        int sB = (int)ewc.fisher_B_q[l].size();
+        for (int i = 0; i < sA; i++)
+            bk.lora_q.gA[i] += 2.f * lambda * ewc.fisher_A_q[l][i]
+                                * (bk.lora_q.A[i] - ewc.theta_star_A_q[l][i]);
+        for (int i = 0; i < sB; i++)
+            bk.lora_q.gB[i] += 2.f * lambda * ewc.fisher_B_q[l][i]
+                                * (bk.lora_q.B[i] - ewc.theta_star_B_q[l][i]);
+        for (int i = 0; i < sA; i++)
+            bk.lora_v.gA[i] += 2.f * lambda * ewc.fisher_A_v[l][i]
+                                * (bk.lora_v.A[i] - ewc.theta_star_A_v[l][i]);
+        for (int i = 0; i < sB; i++)
+            bk.lora_v.gB[i] += 2.f * lambda * ewc.fisher_B_v[l][i]
+                                * (bk.lora_v.B[i] - ewc.theta_star_B_v[l][i]);
+    }
+    model.step(0.f, tc.lr_lora, tc.lr_emb, tc.grad_clip, false, true);
+}
+
+static void bench_ewc(const ModelConfig& cfg, const Tasks& tasks,
+                      const TrainConfig& tcfg) {
+    printf("\n  ─── EWC Baseline (Kirkpatrick et al. 2017) ───\n");
+
+    // Build and pre-train a fresh model
+    Transformer model_ewc(cfg, 42);
+    {
+        TrainConfig tc2 = tcfg;
+        tc2.pretrain_epochs = 300;
+        pretrain(model_ewc, tasks, tc2);
+    }
+
+    // Compute Fisher information
+    printf("  Computing Fisher information (100 samples)...\n");
+    EWCState ewc;
+    compute_fisher(ewc, model_ewc, tasks, 100);
+
+    // Measure recall on Task A before adaptation
+    float r_A_before = tasks.recall1(model_ewc, 100, false);
+
+    // Run same 5-task sequence as part1 (gen_A, gen_B_perm variants)
+    EnergyMeter em;
+    for (int s = 0; s < 20; s++) {
+        auto ti = tasks.gen_A(s);
+        ewc_adapt_step(model_ewc, ewc, ti, tcfg, 1.0f);
+    }
+    float r_A_mid = tasks.recall1(model_ewc, 100, false);
+    for (int s = 0; s < 20; s++) {
+        auto ti = tasks.gen_B_perm(s + 100);
+        ewc_adapt_step(model_ewc, ewc, ti, tcfg, 1.0f);
+    }
+    float r_A_after = tasks.recall1(model_ewc, 100, false);
+    float forgetting_ewc = std::max(0.f, r_A_mid - r_A_after);
+
+    // Build and pre-train CPI model for comparison
+    Transformer model_cpi(cfg, 42);
+    {
+        TrainConfig tc2 = tcfg;
+        tc2.pretrain_epochs = 300;
+        pretrain(model_cpi, tasks, tc2);
+    }
+    part1(model_cpi, tasks, tcfg);
+    float r_cpi_before = tasks.recall1(model_cpi, 100, false);
+    for (int s = 0; s < 20; s++) {
+        auto ti = tasks.gen_B_perm(s + 100);
+        micro_session(model_cpi, ti, tcfg, em);
+    }
+    float r_cpi_after = tasks.recall1(model_cpi, 100, false);
+    float forgetting_cpi = std::max(0.f, r_cpi_before - r_cpi_after);
+
+    printf("\n  EWC forgetting:  %.4f  CPI forgetting:  %.4f\n",
+           forgetting_ewc, forgetting_cpi);
+    printf("  %s\n", forgetting_ewc <= forgetting_cpi + 0.1f ?
+           "EWC competitive with CPI" : "CPI outperforms EWC");
+}
+
+static void bench_pure_lora(const ModelConfig& cfg, const Tasks& tasks,
+                             const TrainConfig& tcfg) {
+    printf("\n  ─── Pure LoRA Baseline (no PC learning) ───\n");
+
+    Transformer model(cfg, 42);
+    {
+        TrainConfig tc2 = tcfg;
+        tc2.pretrain_epochs = 300;
+        pretrain(model, tasks, tc2);
+    }
+
+    EnergyMeter em;
+    // Phase 1: Train Task A
+    for (int s = 0; s < 20; s++) {
+        auto toks = tasks.gen_A(s);
+        // micro_session but skip PC learning
+        for (int step = 0; step < tcfg.adapt_steps; step++) {
+            auto fwd = model.forward(toks, true);
+            auto [l, d_h] = model.loss_and_grad(fwd, toks);
+            model.backward(fwd, d_h, toks, false, true);
+            // NOTE: skip pc.learn() calls
+            if ((step + 1) % 3 == 0)
+                model.step(0.f, tcfg.lr_lora, tcfg.lr_emb, tcfg.grad_clip, false, true);
+        }
+        model.step(0.f, tcfg.lr_lora, tcfg.lr_emb, tcfg.grad_clip, false, true);
+    }
+    float r_before = tasks.recall1(model, 100, false);
+
+    // Phase 2: Attack with Task B
+    for (int s = 0; s < 20; s++) {
+        auto toks = tasks.gen_B_perm(s + 100);
+        for (int step = 0; step < tcfg.adapt_steps; step++) {
+            auto fwd = model.forward(toks, true);
+            auto [l, d_h] = model.loss_and_grad(fwd, toks);
+            model.backward(fwd, d_h, toks, false, true);
+            if ((step + 1) % 3 == 0)
+                model.step(0.f, tcfg.lr_lora, tcfg.lr_emb, tcfg.grad_clip, false, true);
+        }
+        model.step(0.f, tcfg.lr_lora, tcfg.lr_emb, tcfg.grad_clip, false, true);
+    }
+    float r_after = tasks.recall1(model, 100, false);
+    float forgetting_pure = std::max(0.f, r_before - r_after);
+    printf("  Pure LoRA forgetting: %.4f\n", forgetting_pure);
+    printf("  (Without PC monitoring, forgetting may be higher)\n");
+}
+
+static void bench_multiseed(const ModelConfig& cfg, const TrainConfig& tcfg) {
+    printf("\n  ─── Multi-seed Forgetting (N=5 seeds) ───\n");
+    std::vector<int> seeds = {42, 123, 456, 789, 1337};
+    std::vector<float> forgettings;
+
+    printf("  %-6s  %-12s  %-12s  %-12s\n",
+           "Seed", "RecallA_pre", "RecallA_post", "Forgetting");
+    printf("  %s\n", std::string(46, '-').c_str());
+
+    for (int seed : seeds) {
+        Tasks task_s(cfg.vocab, cfg.ctx, (unsigned)seed);
+        Transformer model(cfg, (unsigned)seed);
+
+        {
+            TrainConfig tc2 = tcfg;
+            tc2.pretrain_epochs = 300;
+            pretrain(model, task_s, tc2);
+        }
+
+        EnergyMeter em;
+        for (int s = 0; s < 20; s++) {
+            auto toks = task_s.gen_A(s);
+            micro_session(model, toks, tcfg, em);
+        }
+        float r_pre = task_s.recall1(model, 100, false);
+
+        for (int s = 0; s < 20; s++) {
+            auto toks = task_s.gen_B_perm(s + 100);
+            micro_session(model, toks, tcfg, em);
+        }
+        float r_post = task_s.recall1(model, 100, false);
+        float f = std::max(0.f, r_pre - r_post);
+        forgettings.push_back(f);
+        printf("  %-6d  %-12.4f  %-12.4f  %-12.4f\n", seed, r_pre, r_post, f);
+    }
+
+    float mean = 0.f, var = 0.f;
+    for (float f : forgettings) mean += f;
+    mean /= forgettings.size();
+    for (float f : forgettings) var += (f - mean) * (f - mean);
+    var /= forgettings.size();
+    float std_dev = sqrtf(var);
+
+    printf("\n  Multi-seed forgetting (N=5 seeds): mean=%.4f std=%.4f\n",
+           mean, std_dev);
+}
+
+static void bench_baselines(const ModelConfig& cfg, const Tasks& tasks,
+                             const TrainConfig& tcfg) {
+    print_separator("BASELINES: EWC + Pure LoRA + Multi-seed");
+    bench_ewc(cfg, tasks, tcfg);
+    bench_pure_lora(cfg, tasks, tcfg);
+    bench_multiseed(cfg, tcfg);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// §14  MAIN
 // ═══════════════════════════════════════════════════════════════════════════
 
 } // namespace cpi
@@ -1907,6 +2166,19 @@ int main(int argc, char* argv[]) {
     if (mode == "pretrain") {
         Transformer model(cfg, 42);
         pretrain(model, tasks, tcfg);
+        return 0;
+    }
+
+    if (mode == "baselines") {
+        Transformer model(cfg, 42);
+        auto pre = pretrain(model, tasks, tcfg);
+        (void)pre;
+        bench_baselines(cfg, tasks, tcfg);
+        return 0;
+    }
+
+    if (mode == "multiseed") {
+        bench_multiseed(cfg, tcfg);
         return 0;
     }
 

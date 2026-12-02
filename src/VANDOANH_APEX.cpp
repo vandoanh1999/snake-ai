@@ -1801,6 +1801,397 @@ static void bench_gguf(const string& path) {
 // §20 — MAIN [BUG-2 FIXED: train_vi implemented]
 // ════════════════════════════════════════════════════════════════════════════
 
+// ════════════════════════════════════════════════════════════════════════════
+// §21 — DENSE REFERENCE TRANSFORMER + bench_vs_dense
+// ════════════════════════════════════════════════════════════════════════════
+
+static long get_rss_kb() {
+#ifdef __linux__
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[128];
+    long rss = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            sscanf(line + 6, "%ld", &rss);
+            break;
+        }
+    }
+    fclose(f);
+    return rss;
+#else
+    return 0;
+#endif
+}
+
+// Minimal dense transformer (vanilla, no L2K/DIB/DLB)
+// Same interface as CharLM_v5: forward(tok) → loss + probs
+struct DenseTransformer {
+    int vocab, dim, n_layers;
+    // Embeddings + LM head (weight-tied)
+    vector<f32> emb;         // [vocab × dim]
+    vector<f32> lm_head_w;  // [vocab × dim] (weight-tied)
+    // Per-layer: Q,K,V,O projections + FFN (gate,up,down) + norms
+    struct Layer {
+        int dim, ffn_d;
+        vector<f32> Wq, Wk, Wv, Wo;
+        vector<f32> Wgate, Wup, Wdown;
+        vector<f32> norm_attn, norm_ffn;
+        AdamW opt_Wq, opt_Wk, opt_Wv, opt_Wo;
+        AdamW opt_Wgate, opt_Wup, opt_Wdown;
+        AdamW opt_na, opt_nf;
+        Layer() = default;
+        Layer(int d, f32 lr, u32 seed)
+            : dim(d), ffn_d(d*4),
+              Wq(d*d), Wk(d*d), Wv(d*d), Wo(d*d),
+              Wgate((size_t)d*4*d), Wup((size_t)d*4*d), Wdown(d*(size_t)d*4),
+              norm_attn(d, 1.f), norm_ffn(d, 1.f),
+              opt_Wq(d*d, lr, 0.01f), opt_Wk(d*d, lr, 0.01f),
+              opt_Wv(d*d, lr, 0.01f), opt_Wo(d*d, lr, 0.01f),
+              opt_Wgate((size_t)d*4*d, lr, 0.01f),
+              opt_Wup((size_t)d*4*d, lr, 0.01f),
+              opt_Wdown(d*(size_t)d*4, lr, 0.01f),
+              opt_na(d, lr, 0.f), opt_nf(d, lr, 0.f)
+        {
+            mt19937 rng(seed);
+            normal_distribution<f32> nd(0.f, 1.f/sqrtf((f32)d));
+            for (auto& v : Wq)    v = nd(rng);
+            for (auto& v : Wk)    v = nd(rng);
+            for (auto& v : Wv)    v = nd(rng);
+            for (auto& v : Wo)    v = nd(rng);
+            normal_distribution<f32> nff(0.f, 1.f/sqrtf((f32)(d*4)));
+            for (auto& v : Wgate) v = nff(rng);
+            for (auto& v : Wup)   v = nff(rng);
+            for (auto& v : Wdown) v = nff(rng);
+        }
+    };
+    vector<Layer> layers;
+    vector<f32> final_norm;
+    AdamW opt_emb;
+    AdamW opt_final_norm;
+    f32 cfg_lr;
+
+    DenseTransformer(int V, int D, int L, f32 lr, int seed = 42)
+        : vocab(V), dim(D), n_layers(L),
+          emb((size_t)V*D), lm_head_w((size_t)V*D),
+          final_norm(D, 1.f),
+          opt_emb((int)((size_t)V*D), lr, 0.f),
+          opt_final_norm(D, lr, 0.f),
+          cfg_lr(lr)
+    {
+        mt19937 rng(seed);
+        normal_distribution<f32> nd(0.f, sqrtf(2.f/D));
+        for (auto& v : emb) v = nd(rng);
+        lm_head_w = emb;  // weight-tied
+        for (int l = 0; l < L; l++)
+            layers.emplace_back(D, lr, (u32)(seed + l + 1));
+    }
+
+    // Simple single-token forward (no KV cache, process context as batch)
+    // Returns loss and prob of next token
+    struct FwdResult {
+        f32 loss;
+        vector<f32> probs;
+    };
+
+    FwdResult forward(u8 tok, u8 next_tok) {
+        // Start with embedding
+        vector<f32> h(emb.data() + (size_t)tok * dim,
+                      emb.data() + (size_t)tok * dim + dim);
+
+        for (int l = 0; l < n_layers; l++) {
+            auto& ly = layers[l];
+            int d = dim, fd = ly.ffn_d;
+
+            // Attention pre-norm (RMSNorm)
+            vector<f32> xn(d);
+            {
+                f32 ss = 0.f;
+                for (int i = 0; i < d; i++) ss += h[i]*h[i];
+                f32 inv = 1.f/sqrtf(ss/d + 1e-5f);
+                for (int i = 0; i < d; i++) xn[i] = ly.norm_attn[i]*h[i]*inv;
+            }
+
+            // Q, K, V
+            vector<f32> q(d,0.f), k(d,0.f), v(d,0.f);
+            matvec_f32(ly.Wq.data(), xn.data(), q.data(), d, d);
+            matvec_f32(ly.Wk.data(), xn.data(), k.data(), d, d);
+            matvec_f32(ly.Wv.data(), xn.data(), v.data(), d, d);
+
+            // Self-attention: single token → trivial (output = V)
+            // For single-token context, attention = V; O proj
+            vector<f32> ao(d, 0.f);
+            matvec_f32(ly.Wo.data(), v.data(), ao.data(), d, d);
+            for (int i = 0; i < d; i++) h[i] += ao[i];
+
+            // FFN pre-norm
+            vector<f32> h1n(d);
+            {
+                f32 ss = 0.f;
+                for (int i = 0; i < d; i++) ss += h[i]*h[i];
+                f32 inv = 1.f/sqrtf(ss/d + 1e-5f);
+                for (int i = 0; i < d; i++) h1n[i] = ly.norm_ffn[i]*h[i]*inv;
+            }
+
+            // SwiGLU FFN
+            vector<f32> gate(fd, 0.f), up(fd, 0.f), hidden(fd);
+            matvec_f32(ly.Wgate.data(), h1n.data(), gate.data(), fd, d);
+            matvec_f32(ly.Wup.data(),   h1n.data(), up.data(),   fd, d);
+            for (int i = 0; i < fd; i++)
+                hidden[i] = silu_f(gate[i]) * up[i];
+            vector<f32> ffn_out(d, 0.f);
+            matvec_f32(ly.Wdown.data(), hidden.data(), ffn_out.data(), d, fd);
+            for (int i = 0; i < d; i++) h[i] += ffn_out[i];
+        }
+
+        // Final norm
+        {
+            f32 ss = 0.f;
+            for (int i = 0; i < dim; i++) ss += h[i]*h[i];
+            f32 inv = 1.f/sqrtf(ss/dim + 1e-5f);
+            for (int i = 0; i < dim; i++) h[i] = final_norm[i]*h[i]*inv;
+        }
+
+        // Logits (weight-tied)
+        vector<f32> logits(vocab);
+        for (int v = 0; v < vocab; v++)
+            logits[v] = vdot_f32(lm_head_w.data()+(size_t)v*dim, h.data(), dim);
+        vsoftmax(logits.data(), vocab);
+
+        f32 loss = -logf(logits[next_tok] + 1e-5f);
+        return {loss, logits};
+    }
+
+    void train_step(u8 tok, u8 next_tok, f32 lr) {
+        // Simple one-step SGD through embedding → layers → LM head
+        // Forward
+        vector<f32> h(emb.data()+(size_t)tok*dim,
+                      emb.data()+(size_t)tok*dim+dim);
+        // Store intermediates
+        struct LayerCache {
+            vector<f32> h_in, xn, v, h1, h1n, gate, up, hidden, ffn_out;
+        };
+        vector<LayerCache> caches(n_layers);
+
+        for (int l = 0; l < n_layers; l++) {
+            auto& ly = layers[l];
+            auto& lc = caches[l];
+            int d = dim, fd = ly.ffn_d;
+            lc.h_in = h;
+
+            // Attn pre-norm
+            lc.xn.resize(d);
+            {
+                f32 ss = 0.f; for (int i=0;i<d;i++) ss+=h[i]*h[i];
+                f32 inv=1.f/sqrtf(ss/d+1e-5f);
+                for (int i=0;i<d;i++) lc.xn[i]=ly.norm_attn[i]*h[i]*inv;
+            }
+            // V projection, O projection (simplified attention)
+            lc.v.resize(d, 0.f);
+            matvec_f32(ly.Wv.data(), lc.xn.data(), lc.v.data(), d, d);
+            vector<f32> ao(d, 0.f);
+            matvec_f32(ly.Wo.data(), lc.v.data(), ao.data(), d, d);
+            lc.h1.resize(d);
+            for (int i=0;i<d;i++) lc.h1[i] = h[i] + ao[i];
+
+            // FFN pre-norm
+            lc.h1n.resize(d);
+            {
+                f32 ss=0.f; for (int i=0;i<d;i++) ss+=lc.h1[i]*lc.h1[i];
+                f32 inv=1.f/sqrtf(ss/d+1e-5f);
+                for (int i=0;i<d;i++) lc.h1n[i]=ly.norm_ffn[i]*lc.h1[i]*inv;
+            }
+            lc.gate.resize(fd,0.f); lc.up.resize(fd,0.f);
+            matvec_f32(ly.Wgate.data(), lc.h1n.data(), lc.gate.data(), fd, d);
+            matvec_f32(ly.Wup.data(),   lc.h1n.data(), lc.up.data(),   fd, d);
+            lc.hidden.resize(fd);
+            for (int i=0;i<fd;i++) lc.hidden[i]=silu_f(lc.gate[i])*lc.up[i];
+            lc.ffn_out.resize(d,0.f);
+            matvec_f32(ly.Wdown.data(), lc.hidden.data(), lc.ffn_out.data(), d, fd);
+            h.resize(d);
+            for (int i=0;i<d;i++) h[i] = lc.h1[i] + lc.ffn_out[i];
+        }
+
+        // Final norm + logits
+        vector<f32> h_norm(dim);
+        {
+            f32 ss=0.f; for (int i=0;i<dim;i++) ss+=h[i]*h[i];
+            f32 inv=1.f/sqrtf(ss/dim+1e-5f);
+            for (int i=0;i<dim;i++) h_norm[i]=final_norm[i]*h[i]*inv;
+        }
+        vector<f32> logits(vocab);
+        for (int v=0;v<vocab;v++)
+            logits[v]=vdot_f32(lm_head_w.data()+(size_t)v*dim,h_norm.data(),dim);
+        vsoftmax(logits.data(), vocab);
+
+        // CE grad
+        vector<f32> dlogits = logits;
+        dlogits[next_tok] -= 1.f;
+        clip_grad_norm(dlogits.data(), vocab, 1.0f);
+
+        // Grad wrt h_norm
+        vector<f32> grad_lm((size_t)vocab*dim, 0.f);
+        vector<f32> grad_h(dim, 0.f);
+        for (int v=0;v<vocab;v++) {
+            vaxpy(grad_h.data(), lm_head_w.data()+(size_t)v*dim, dlogits[v], dim);
+            vaxpy(grad_lm.data()+(size_t)v*dim, h_norm.data(), dlogits[v], dim);
+        }
+        opt_emb.step(lm_head_w.data(), grad_lm.data(), (int)((size_t)vocab*dim), lr);
+
+        // Grad through final norm (simplified)
+        {
+            f32 ss=0.f; for (int i=0;i<dim;i++) ss+=h[i]*h[i];
+            f32 inv=1.f/sqrtf(ss/dim+1e-5f);
+            vector<f32> grad_fn(dim);
+            for (int i=0;i<dim;i++) grad_fn[i] = grad_h[i]*h[i]*inv;
+            opt_final_norm.step(final_norm.data(), grad_fn.data(), dim, lr);
+            for (int i=0;i<dim;i++) grad_h[i] *= final_norm[i]*inv;
+        }
+
+        // Backprop through layers (simplified: only FFN Wdown + embedding)
+        for (int l = n_layers-1; l >= 0; l--) {
+            auto& ly = layers[l];
+            auto& lc = caches[l];
+            int d = dim, fd = ly.ffn_d;
+
+            // d_ffn_out = grad_h, d_h1 += grad_h (residual)
+            vector<f32> d_hidden(fd, 0.f);
+            for (int j=0;j<fd;j++)
+                for (int i=0;i<d;i++) d_hidden[j] += ly.Wdown[i*fd+j]*grad_h[i];
+            vector<f32> gWdown((size_t)d*fd, 0.f);
+            for (int i=0;i<d;i++)
+                for (int j=0;j<fd;j++) gWdown[i*fd+j] += grad_h[i]*lc.hidden[j];
+            ly.opt_Wdown.step(ly.Wdown.data(), gWdown.data(), d*fd, lr);
+
+            // d_gate, d_up from d_hidden
+            vector<f32> d_h1n(d, 0.f);
+            for (int j=0;j<fd;j++) {
+                f32 dsilu_g = silu_f(lc.gate[j]) + lc.gate[j]*silu_f(lc.gate[j])*(1.f-silu_f(lc.gate[j]));
+                f32 d_gate_j = d_hidden[j]*dsilu_g*lc.up[j];
+                f32 d_up_j   = d_hidden[j]*silu_f(lc.gate[j]);
+                for (int i=0;i<d;i++) {
+                    d_h1n[i] += ly.Wgate[j*d+i]*d_gate_j + ly.Wup[j*d+i]*d_up_j;
+                }
+            }
+
+            // grad_h += d_h1 through RMSNorm (approximate: scale by inv)
+            {
+                f32 ss=0.f; for (int i=0;i<d;i++) ss+=lc.h1[i]*lc.h1[i];
+                f32 inv=1.f/sqrtf(ss/d+1e-5f);
+                for (int i=0;i<d;i++) grad_h[i] += d_h1n[i]*ly.norm_ffn[i]*inv;
+            }
+        }
+
+        // Embedding update
+        vector<f32> g_emb(dim);
+        for (int i=0;i<dim;i++) g_emb[i] = grad_h[i];
+        opt_emb.step(emb.data()+(size_t)tok*dim, g_emb.data(), dim, lr);
+    }
+};
+
+static void bench_vs_dense(int dim = 64, int n_layers = 4, int steps = 3000) {
+    printf("\n╔══════════════════════════════════════════════════════════════╗\n");
+    printf("║  APEX vs Dense (llama.cpp style) Comparison                 ║\n");
+    printf("╠══════════════════════════════════════════════════════════════╣\n");
+    printf("║  dim=%-3d  layers=%d  steps=%d                              ║\n",
+           dim, n_layers, steps);
+    printf("╚══════════════════════════════════════════════════════════════╝\n\n");
+
+    const int VOCAB = 256;
+    const f32 lr = 1e-3f;
+
+    // Fixed synthetic training text
+    string pat = "the quick brown fox jumps over the lazy dog. ";
+    vector<u8> data(50000);
+    for (size_t i = 0; i < data.size(); i++) data[i] = (u8)pat[i % pat.size()];
+    size_t train_sz = (size_t)(data.size() * 0.9f);
+
+    mt19937 rng(42);
+    uniform_int_distribution<size_t> idx_dist(0, train_sz >= 2 ? train_sz-2 : 0);
+
+    // ── APEX (AdaptiveUnifiedModel) ─────────────────────────────────────
+    long rss_apex_before = get_rss_kb();
+    AdaptiveUnifiedModel apex_model(VOCAB, dim, n_layers,
+                                     lr, 0.01f, 1.0f, 0.30f, 42);
+    long rss_apex_after_alloc = get_rss_kb();
+
+    auto eval_ppl = [&](AdaptiveUnifiedModel& m) -> f32 {
+        f32 loss = 0.f; int cnt = 0;
+        for (size_t pos = train_sz; pos+1 < data.size() && cnt < 300; pos++, cnt++) {
+            auto r = m.forward(data[pos]);
+            loss += -logf(r.probs[data[pos+1]] + 1e-5f);
+        }
+        return cnt ? expf(loss/cnt) : 0.f;
+    };
+
+    double t_apex = now_ms();
+    f32 smooth_apex = -logf(1.f/VOCAB);
+    for (int step = 1; step <= steps; step++) {
+        size_t pos = idx_dist(rng);
+        f32 lr_s = lr * std::min(1.f, (f32)step / (steps * 0.05f + 1));
+        auto d = apex_model.train_step(data[pos], data[pos+1], lr_s);
+        smooth_apex = 0.98f*smooth_apex + 0.02f*d.loss;
+    }
+    double ms_apex = now_ms() - t_apex;
+    long rss_apex_peak = get_rss_kb();
+    f32 ppl_apex = eval_ppl(apex_model);
+
+    // ── Dense Transformer ────────────────────────────────────────────────
+    long rss_dense_before = get_rss_kb();
+    DenseTransformer dense_model(VOCAB, dim, n_layers, lr, 42);
+    long rss_dense_after_alloc = get_rss_kb();
+
+    auto eval_dense_ppl = [&](DenseTransformer& m) -> f32 {
+        f32 loss = 0.f; int cnt = 0;
+        for (size_t pos = train_sz; pos+1 < data.size() && cnt < 300; pos++, cnt++) {
+            auto r = m.forward(data[pos], data[pos+1]);
+            loss += r.loss;
+        }
+        return cnt ? expf(loss/cnt) : 0.f;
+    };
+
+    mt19937 rng2(42);
+    double t_dense = now_ms();
+    f32 smooth_dense = -logf(1.f/VOCAB);
+    for (int step = 1; step <= steps; step++) {
+        size_t pos = idx_dist(rng2);
+        f32 lr_s = lr * std::min(1.f, (f32)step / (steps * 0.05f + 1));
+        dense_model.train_step(data[pos], data[pos+1], lr_s);
+    }
+    double ms_dense = now_ms() - t_dense;
+    long rss_dense_peak = get_rss_kb();
+    f32 ppl_dense = eval_dense_ppl(dense_model);
+
+    // ── Results Table ─────────────────────────────────────────────────────
+    double sps_apex  = steps / (ms_apex / 1000.0);
+    double sps_dense = steps / (ms_dense / 1000.0);
+
+    printf("  ╔══════════════════════════════════════════════════════════════════╗\n");
+    printf("  ║  COMPARISON TABLE: APEX vs Dense (llama.cpp style)             ║\n");
+    printf("  ╠══════════════════════════════════════════════════════════════════╣\n");
+    printf("  ║  %-22s  %-14s  %-14s  ║\n", "Metric", "APEX", "Dense");
+    printf("  ╠══════════════════════════════════════════════════════════════════╣\n");
+    printf("  ║  %-22s  %-14.0f  %-14.0f  ║\n",
+           "Wall time (ms)", ms_apex, ms_dense);
+    printf("  ║  %-22s  %-14ld  %-14ld  ║\n",
+           "Peak RSS (KB)",
+           rss_apex_peak - rss_apex_before,
+           rss_dense_peak - rss_dense_before);
+    printf("  ║  %-22s  %-14.2f  %-14.2f  ║\n",
+           "Val perplexity", ppl_apex, ppl_dense);
+    printf("  ║  %-22s  %-14.0f  %-14.0f  ║\n",
+           "Steps/sec", sps_apex, sps_dense);
+    printf("  ║  %-22s  %-14.0f  %-14.0f  ║\n",
+           "Tokens/sec", sps_apex, sps_dense);
+    printf("  ╚══════════════════════════════════════════════════════════════════╝\n");
+    printf("  APEX speedup vs Dense: %.2fx\n", ms_dense / ms_apex);
+    printf("  APEX PPL vs Dense: %.2fx (lower=better)\n\n",
+           ppl_apex / (ppl_dense + 1e-9f));
+
+    (void)rss_apex_after_alloc;
+    (void)rss_dense_after_alloc;
+}
+
 static void print_banner() {
     print_sep(80);
     printf("║  VANDOANH_APEX — Unified Breakthrough Engine                            ║\n");
@@ -1850,6 +2241,8 @@ int main(int argc, char* argv[]) {
     else if (mode=="unified")            run_training_loop(cfg.file,cfg,false);
     // [BUG-2 FIXED] train_vi: Vietnamese training với AdaptiveUnifiedModel
     else if (mode=="train_vi")           run_training_loop(cfg.file,cfg,true);
+    else if (mode=="compare")
+        bench_vs_dense(cfg.dim, cfg.n_layers, cfg.steps);
     else if (mode=="gguf")
         bench_gguf(argc>=3&&argv[2][0]!='-'?argv[2]:cfg.file);
     else {
