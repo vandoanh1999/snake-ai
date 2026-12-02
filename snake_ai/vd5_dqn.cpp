@@ -303,23 +303,85 @@ struct SnakeEnv {
     }
     vector<int> safe_actions() const { return safe_actions_for(ego); }
 
-    // Heuristic đối thủ TẠM THỜI: an toàn + ưu tiên (không gian trống - 2*khoảng
-    // cách mồi), cùng công thức tinh thần với policy_greedy_flood. KHÔNG phải
-    // bản port của bot_chatgpt/owen/gemini/deepseek/claude — việc đó cần một
-    // lượt riêng vì mỗi bot có heuristic SODA/A*/manifold khác nhau khá phức
-    // tạp trong battle_final.py, port sai một bot còn tệ hơn không port.
+    // BRUTAL heuristic — 4 phong cách đối kháng xoay vòng theo agent index:
+    //   HUNTER (slot 6,7):  săn rắn ngắn hơn, phạt vào ô sát đầu địch dài hơn
+    //   AGGRESSIVE (slot 8,9): tối đa kill + mồi, chấp nhận rủi ro
+    //   DEFENSIVE (slot 10): tối đa không gian + đuổi đuôi
+    //   FOOD (slot 11): BFS thẳng mồi, không quan tâm địch
+    // Tất cả đều phạt nặng khi đi vào ô nguy hiểm h2h với rắn >= độ dài mình.
     int heuristic_move(int agent) const {
         if (snakes[agent].empty()) return -1;
         auto safe = safe_actions_for(agent);
+        if (safe.empty()) return 0;
         Pos hd = snakes[agent].front();
-        if (safe.empty()) return 0; // chết chắc, hành động nào cũng vậy
+        int my_len = (int)snakes[agent].size();
         Pos food = nearest_food(hd);
+
+        // Tìm địch gần nhất + địch ngắn hơn gần nhất
+        int ne_idx = -1, ne_dist = 9999;
+        int prey_idx = -1, prey_dist = 9999;
+        for (int j = 0; j < N_AGENTS; j++) {
+            if (j == agent || snakes[j].empty()) continue;
+            Pos ej = snakes[j].front();
+            int d = abs(ej.r - hd.r) + abs(ej.c - hd.c);
+            if (d < ne_dist) { ne_dist = d; ne_idx = j; }
+            if ((int)snakes[j].size() < my_len - 1 && d < prey_dist) {
+                prey_dist = d; prey_idx = j;
+            }
+        }
+
+        int style = agent % 4; // 0=hunter,1=aggressive,2=defensive,3=food
         int best = safe[0]; float best_score = -1e9f;
+
         for (int a : safe) {
             Pos nx{hd.r + DELTA[a].r, hd.c + DELTA[a].c};
             int space = flood_fill_for(agent, nx);
-            float dist = (float)(abs(food.r - nx.r) + abs(food.c - nx.c));
-            float score = (float)space - 2.f * dist;
+            float food_dist = (float)(abs(food.r - nx.r) + abs(food.c - nx.c));
+            float score = 0.f;
+
+            // --- Phạt nặng: đi vào ô sát đầu địch dài hơn / bằng (h2h nguy hiểm)
+            for (int j = 0; j < N_AGENTS; j++) {
+                if (j == agent || snakes[j].empty()) continue;
+                if ((int)snakes[j].size() >= my_len) {
+                    Pos ej = snakes[j].front();
+                    if (abs(ej.r - nx.r) + abs(ej.c - nx.c) == 1)
+                        score -= 80.f; // ngăn đâm đầu vào rắn to hơn
+                }
+            }
+
+            switch (style) {
+            case 0: // HUNTER: không gian + săn con mồi
+                score += (float)space * 8.f - 1.5f * food_dist;
+                if (prey_idx >= 0) {
+                    Pos prey = snakes[prey_idx].front();
+                    float d2prey = (float)(abs(prey.r - nx.r) + abs(prey.c - nx.c));
+                    score += (20.f - d2prey) * 3.f; // tiến sát mồi
+                }
+                break;
+            case 1: // AGGRESSIVE: giết + mồi, không gian thứ yếu
+                score += (float)space * 5.f - 2.f * food_dist;
+                if (prey_idx >= 0) {
+                    Pos prey = snakes[prey_idx].front();
+                    // bonus nếu ô mới sát đầu prey (cơ hội kill h2h)
+                    if (abs(prey.r - nx.r) + abs(prey.c - nx.c) == 1)
+                        score += 60.f;
+                }
+                break;
+            case 2: { // DEFENSIVE: không gian max + đuổi đuôi mình
+                score += (float)space * 15.f;
+                // đuổi đuôi mình khi no (space preservation)
+                Pos tail = snakes[agent].back();
+                float tail_dist = (float)(abs(tail.r - nx.r) + abs(tail.c - nx.c));
+                if (my_len >= 5) score += (10.f - tail_dist) * 2.f;
+                score -= 1.f * food_dist;
+                break;
+            }
+            case 3: // FOOD SEEKER: BFS thẳng mồi
+                score -= 4.f * food_dist;
+                score += (float)space * 3.f;
+                break;
+            }
+
             if (score > best_score) { best_score = score; best = a; }
         }
         return best;
@@ -568,39 +630,51 @@ struct SnakeEnv {
         bool done = false;
 
         if (died[ego]) {
-            // Phân biệt loại cái chết:
-            // DR_SELF (tự đâm thân mình): penalty nặng nhất
-            // DR_WALL (đâm tường): penalty nặng
-            // DR_HEAD (head-to-head ngắn hơn): chấp nhận được
-            // DR_BODY/DR_STARVE: penalty chuẩn
+            // Chết ngu (tự đâm/tường) = phạt nặng nhất → buộc thoát bản năng tự hủy
+            // Chết vì đấu trí (h2h khi ngắn hơn) = phạt nhẹ → khuyến khích rủi ro
             float death_penalty;
             switch (dreasons[ego]) {
-                case DR_SELF:  death_penalty = 15.f; break;
-                case DR_WALL:  death_penalty = 13.f; break;
+                case DR_SELF:  death_penalty = 20.f; break; // tự đâm: thảm họa
+                case DR_WALL:  death_penalty = 15.f; break; // đâm tường: ngu
+                case DR_HEAD:  death_penalty =  8.f; break; // h2h thua: chấp nhận
                 default:       death_penalty = 10.f; break;
             }
-            reward = -death_penalty + 15.f * ego_kills;
+            reward = -death_penalty + 25.f * ego_kills; // kill reward: 15→25
             done = true;
         } else {
             Pos hd_after = snakes[ego].front();
-            reward = ate[ego] ? 10.f : -0.11f;
-            reward += 15.f * ego_kills;  // tăng kill reward 10→15
+            reward = ate[ego] ? 15.f : -0.11f; // ăn mồi: 10→15
+            reward += 25.f * ego_kills;         // kill reward: 15→25
+
             if (!ate[ego]) {
                 Pos food_after = nearest_food(hd_after);
                 int dist_after = abs(food_after.r - hd_after.r) + abs(food_after.c - hd_after.c);
-                reward += (dist_after < dist_before) ? 0.1f : 0.f;
+                reward += (dist_after < dist_before) ? 0.15f : -0.05f; // tiến/lùi mồi
                 int space_after = flood_fill_for(ego, hd_after);
-                if (space_after < space_before) reward -= space_penalty * (space_before - space_after) / (float)max(1, space_before);
-                else reward += space_bonus;
+                if (space_after < space_before)
+                    reward -= space_penalty * (space_before - space_after) / (float)max(1, space_before);
+                else
+                    reward += space_bonus;
+
+                // Phần thưởng độ dài hơn địch: mỗi bước sống, +0.1 / địch ngắn hơn
+                // → buộc tích cực ăn để lớn, không né tránh rồi lười biếng
+                int my_len_now = (int)snakes[ego].size();
+                for (int j = 1; j < N_AGENTS; j++)
+                    if (!snakes[j].empty() && (int)snakes[j].size() < my_len_now)
+                        reward += 0.1f;
+
+                // Phạt lì một chỗ: không ăn > 60 bước + không gian rộng → đang lãng phí
+                if (steps_since_food[ego] > 60 && space_before > 50)
+                    reward -= 0.5f;
             }
 
             int n_alive = 0;
             for (int i = 0; i < N_AGENTS; i++) if (!snakes[i].empty()) n_alive++;
-            if (n_alive <= 1) { // chỉ còn ego (hoặc không còn ai) -> thắng
-                reward += 40.f; // REWARD_WIN, khớp battle_final.py
+            if (n_alive <= 1) {
+                reward += 100.f; // WINNER: 40→100 — phần thưởng sinh tử tối thượng
                 done = true;
             } else if (steps_taken >= max_steps) {
-                reward += 50.f; // REWARD_SURVIVE, khớp battle_final.py
+                reward += 20.f;  // survive timeout: 50→20 — đừng học "sống bằng cách né"
                 done = true;
             }
         }
@@ -1172,32 +1246,50 @@ int policy_dqn_unmasked(QNetwork& net, const array<float, STATE_DIM>& state) {
 // phỏng thay vì chỉ ego (index 0) như trước.
 float reward_for_agent(SnakeEnv& env, int agent, int dist_before, int space_before,
                         const array<bool, N_AGENTS>& ate, const array<bool, N_AGENTS>& died,
-                        const array<int, N_AGENTS>& killer, bool& done_out) {
+                        const array<int, N_AGENTS>& killer, bool& done_out,
+                        const array<DeathReason, N_AGENTS>* dreasons = nullptr) {
     int kills = 0;
     for (int j = 0; j < N_AGENTS; j++) if (died[j] && killer[j] == agent) kills++;
 
     if (died[agent]) {
         done_out = true;
-        return -10.f + 15.f * kills;  // kill reward tăng 10→15
+        float death_penalty = 10.f;
+        if (dreasons) {
+            switch ((*dreasons)[agent]) {
+                case DR_SELF: death_penalty = 20.f; break;
+                case DR_WALL: death_penalty = 15.f; break;
+                case DR_HEAD: death_penalty =  8.f; break;
+                default:      death_penalty = 10.f; break;
+            }
+        }
+        return -death_penalty + 25.f * kills;
     }
-    float reward = ate[agent] ? 10.f : -0.11f;
-    reward += 15.f * kills;  // kill reward tăng 10→15
+    float reward = ate[agent] ? 15.f : -0.11f;
+    reward += 25.f * kills;
     if (!ate[agent]) {
         Pos hd_after = env.snakes[agent].front();
         Pos food_after = env.nearest_food(hd_after);
         int dist_after = abs(food_after.r - hd_after.r) + abs(food_after.c - hd_after.c);
-        reward += (dist_after < dist_before) ? 0.1f : 0.f;
+        reward += (dist_after < dist_before) ? 0.15f : -0.05f;
         int space_after = env.flood_fill_for(agent, hd_after);
         if (space_after < space_before)
             reward -= env.space_penalty * (space_before - space_after) / (float)max(1, space_before);
         else
             reward += env.space_bonus;
+        // length lead bonus
+        int my_len = (int)env.snakes[agent].size();
+        for (int j = 0; j < N_AGENTS; j++)
+            if (!env.snakes[j].empty() && j != agent && (int)env.snakes[j].size() < my_len)
+                reward += 0.1f;
+        // lì một chỗ penalty
+        if (env.steps_since_food[agent] > 60 && space_before > 50)
+            reward -= 0.5f;
     }
     int n_alive = 0;
     for (int i = 0; i < N_AGENTS; i++) if (!env.snakes[i].empty()) n_alive++;
     done_out = false;
-    if (n_alive <= 1) { reward += 40.f; done_out = true; }
-    else if (env.steps_taken >= env.max_steps) { reward += 50.f; done_out = true; }
+    if (n_alive <= 1) { reward += 100.f; done_out = true; }
+    else if (env.steps_taken >= env.max_steps) { reward += 20.f; done_out = true; }
     return reward;
 }
 
@@ -1259,12 +1351,12 @@ float quick_eval(QNetwork& net, int board, int max_steps, uint32_t seed, int epi
             }
             array<bool, N_AGENTS> ate{}, died{};
             array<int, N_AGENTS> killer{};
-            e.step_all(actions, ate, died, killer);
+            e.step_all(actions, ate, died, killer); // quick_eval: no dreasons needed
 
             for (int i = 0; i < n_learners; i++) {
                 if (!alive_learner[i]) continue;
                 bool done_i;
-                float r = reward_for_agent(e, i, dist_before[i], space_before[i], ate, died, killer, done_i);
+                float r = reward_for_agent(e, i, dist_before[i], space_before[i], ate, died, killer, done_i, nullptr);
                 ep_r[i] += r;
                 if (done_i) alive_learner[i] = false;
             }
@@ -1334,9 +1426,19 @@ void mode_train(int argc, char** argv) {
         return chrono::duration<double>(chrono::steady_clock::now() - t_start).count();
     };
 
+    string finetune_from = get_arg(argc, argv, "finetune_from", "");
+
     mt19937 rng(seed);
     QNetwork policy_net(STATE_DIM, hidden, N_ACTIONS, rng);
     QNetwork target_net(STATE_DIM, hidden, N_ACTIONS, rng);
+
+    if (!finetune_from.empty()) {
+        if (policy_net.load_auto(finetune_from, hidden)) {
+            cout << "  [finetune_from] Loaded weights từ: " << finetune_from << "\n";
+        } else {
+            cerr << "  [WARN] Không load được: " << finetune_from << " — bắt đầu fresh\n";
+        }
+    }
     target_net.copy_from(policy_net);
 
     ReplayBuffer replay(buffer_cap, seed + 1);
@@ -1403,14 +1505,15 @@ void mode_train(int argc, char** argv) {
             // 2. tiến 1 bước mô phỏng cho CẢ 12 rắn cùng lúc
             array<bool, N_AGENTS> ate{}, died{};
             array<int, N_AGENTS> killer{};
-            env.step_all(actions, ate, died, killer);
+            array<DeathReason, N_AGENTS> dreasons{};
+            env.step_all(actions, ate, died, killer, &dreasons);
 
             // 3. mỗi learner còn sống trước bước này -> 1 transition riêng,
             //    tất cả đổ chung vào 1 replay buffer / học chung 1 policy_net.
             for (int i = 0; i < n_learners; i++) {
                 if (!learner_alive[i]) continue;
                 bool done_i;
-                float reward = reward_for_agent(env, i, dist_before[i], space_before[i], ate, died, killer, done_i);
+                float reward = reward_for_agent(env, i, dist_before[i], space_before[i], ate, died, killer, done_i, &dreasons);
                 ep_reward_arr[i] += reward;
                 final_len_arr[i] = died[i] ? final_len_arr[i] : (int)env.snakes[i].size();
 
@@ -1711,12 +1814,12 @@ void mode_duel(int argc, char** argv) {
             }
             array<bool, N_AGENTS> ate{}, died{};
             array<int, N_AGENTS> killer{};
-            env.step_all(actions, ate, died, killer);
+            env.step_all(actions, ate, died, killer); // duel mode: no dreasons
 
             for (int i = 0; i < N_AGENTS; i++) {
                 if (!learner_alive[i]) continue;
                 bool done_i;
-                float r = reward_for_agent(env, i, dist_before[i], space_before[i], ate, died, killer, done_i);
+                float r = reward_for_agent(env, i, dist_before[i], space_before[i], ate, died, killer, done_i, nullptr);
                 ep_reward[i] += r;
                 if (!died[i]) final_len[i] = (int)env.snakes[i].size();
                 if (done_i) learner_alive[i] = false;
@@ -1863,11 +1966,12 @@ void run_eval_policy_multi(const string& name, int episodes, int board, int max_
             }
             array<bool, N_AGENTS> ate{}, died{};
             array<int, N_AGENTS> killer{};
-            e.step_all(actions, ate, died, killer);
+            array<DeathReason, N_AGENTS> dreasons_fb{};
+            e.step_all(actions, ate, died, killer, &dreasons_fb);
             for (int i = 0; i < n_learners; i++) {
                 if (!alive_l[i]) continue;
                 bool done_i;
-                float r = reward_for_agent(e, i, dist_b[i], space_b[i], ate, died, killer, done_i);
+                float r = reward_for_agent(e, i, dist_b[i], space_b[i], ate, died, killer, done_i, &dreasons_fb);
                 ep_r[i] += r;
                 if (!died[i]) last_len_l[i] = (int)e.snakes[i].size();
                 if (done_i) alive_l[i] = false;
