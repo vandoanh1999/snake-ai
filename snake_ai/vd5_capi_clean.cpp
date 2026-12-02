@@ -60,13 +60,9 @@ static constexpr int8_t VD5_DR[4] = {-1,  1,  0, 0};
 static constexpr int8_t VD5_DC[4] = { 0,  0, -1, 1};
 
 // ── Schema hash ──────────────────────────────────────────────────────────────
-// FNV-1a 32-bit của:
-//   VD5STEP1:DIM=15:BOARD=20:ACT=4:
-//   f=danger4_UDLR,food_dir4_UDLR,food_abs_dist_dr/B_dc/B,flood_cap40_UDLR,len_B2:
-//   board=0_empty_1_body_2_food:
-//   stride6=hr_hc_tr_tc_lo_hi:tail_own_excl_both
-// => python: 0x470A3937 — PHẢI khớp VD5_SCHEMA_HASH_PY trong dqn_agent.py
-static constexpr uint32_t VD5_SCHEMA_HASH = 0x470A3937u;
+// Hash cho format state 27-dim (thêm 12 chiều enemy info so với bản 15-dim cũ)
+// => python: 0x2B1A4C8E — PHẢI khớp VD5_SCHEMA_HASH_PY trong dqn_agent.py
+static constexpr uint32_t VD5_SCHEMA_HASH = 0x2B1A4C8Eu;
 
 // ── Struct handle cho vd5_* API mới ─────────────────────────────────────────
 struct Vd5Handle {
@@ -122,12 +118,36 @@ static int vd5_flood(const int8_t* board,
     return count;
 }
 
-// Mã hoá state 15 chiều cho 1 con rắn vào out_s[STATE_DIM].
+// Giải mã heads[i*6..]: trả false nếu rắn chết (head_r < 0)
+// ĐỊNH NGHĨA Ở ĐÂY (trước vd5_encode_one) để tránh forward-declaration
+static bool vd5_unpack_head(const int8_t* heads, int i,
+                             int8_t& hr, int8_t& hc,
+                             int8_t& tr, int8_t& tc,
+                             uint16_t& len) noexcept {
+    const int8_t* hi = heads + i * VD5_STRIDE;
+    hr = hi[0]; hc = hi[1];
+    if (hr < 0) return false;
+    tr = hi[2]; tc = hi[3];
+    len = static_cast<uint16_t>(
+        (static_cast<uint8_t>(hi[4])) |
+        (static_cast<uint16_t>(static_cast<uint8_t>(hi[5])) << 8));
+    return true;
+}
+
+// Mã hoá state 27 chiều cho 1 con rắn vào out_s[STATE_DIM].
 // Dùng chung bởi vd5_encode và vd5_step_all.
+// my_idx: index của rắn này trong heads[] (để bỏ qua khi tìm enemy)
+// n_snakes: tổng số rắn trong heads[]
+// heads: nullable — nếu null, 12 chiều enemy info sẽ là 0
+// hunger: steps_since_food / 100.0 (clamp [0,1]), truyền 0.0 nếu không có
 static void vd5_encode_one(const int8_t* board,
                             int8_t hr, int8_t hc,
                             int8_t tr, int8_t tc,
                             uint16_t len,
+                            int my_idx,
+                            int n_snakes,
+                            const int8_t* heads,
+                            float hunger,
                             float* out_s) noexcept {
     // Tìm mồi gần nhất
     int8_t fr = VD5_BOARD_SZ / 2, fc = VD5_BOARD_SZ / 2;
@@ -154,7 +174,7 @@ static void vd5_encode_one(const int8_t* board,
     out_s[6] = (fc < hc) ? 1.0f : 0.0f;
     out_s[7] = (fc > hc) ? 1.0f : 0.0f;
 
-    // [8:9] khoảng cách mồi chuẩn hoá (giá trị tuyệt đối, khớp encode_state_for)
+    // [8:9] khoảng cách mồi chuẩn hoá
     out_s[8] = std::fabsf(static_cast<float>(fr - hr)) / VD5_BOARD_SZ;
     out_s[9] = std::fabsf(static_cast<float>(fc - hc)) / VD5_BOARD_SZ;
 
@@ -172,21 +192,78 @@ static void vd5_encode_one(const int8_t* board,
 
     // [14] độ dài rắn chuẩn hoá
     out_s[14] = static_cast<float>(len) / static_cast<float>(VD5_BOARD_SZ * VD5_BOARD_SZ);
-}
 
-// Giải mã heads[i*6..]: trả false nếu rắn chết (head_r < 0)
-static bool vd5_unpack_head(const int8_t* heads, int i,
-                             int8_t& hr, int8_t& hc,
-                             int8_t& tr, int8_t& tc,
-                             uint16_t& len) noexcept {
-    const int8_t* hi = heads + i * VD5_STRIDE;
-    hr = hi[0]; hc = hi[1];
-    if (hr < 0) return false;
-    tr = hi[2]; tc = hi[3];
-    len = static_cast<uint16_t>(
-        (static_cast<uint8_t>(hi[4])) |
-        (static_cast<uint16_t>(static_cast<uint8_t>(hi[5])) << 8));
-    return true;
+    // ── NEW dims 15-26: enemy info ──────────────────────────────────────────
+    int ne_dr = 0, ne_dc = 0, ne_dist = VD5_BOARD_SZ * 2, ne_len = 1;
+    int n_alive_e = 0;
+    if (heads != nullptr && n_snakes > 0) {
+        for (int j = 0; j < n_snakes; j++) {
+            if (j == my_idx) continue;
+            int8_t ehr, ehc, etr, etc; uint16_t elen;
+            if (!vd5_unpack_head(heads, j, ehr, ehc, etr, etc, elen)) continue;
+            n_alive_e++;
+            int d = abs(static_cast<int>(ehr) - static_cast<int>(hr)) +
+                    abs(static_cast<int>(ehc) - static_cast<int>(hc));
+            if (d < ne_dist) {
+                ne_dist = d;
+                ne_dr   = static_cast<int>(ehr) - static_cast<int>(hr);
+                ne_dc   = static_cast<int>(ehc) - static_cast<int>(hc);
+                ne_len  = static_cast<int>(elen);
+            }
+        }
+    }
+
+    // dim 15-16: nearest enemy direction (signed, normalized)
+    out_s[15] = static_cast<float>(ne_dr) / VD5_BOARD_SZ;
+    out_s[16] = static_cast<float>(ne_dc) / VD5_BOARD_SZ;
+
+    // dim 17: nearest enemy distance (normalized)
+    out_s[17] = static_cast<float>(ne_dist) / static_cast<float>(VD5_BOARD_SZ * 2);
+
+    // dim 18: nearest enemy length (normalized)
+    out_s[18] = static_cast<float>(ne_len) / static_cast<float>(VD5_BOARD_SZ * VD5_BOARD_SZ);
+
+    // dim 19: length ratio my/enemy (capped at 2.0, /2.0 → [0,1])
+    out_s[19] = std::fminf(static_cast<float>(len) / std::fmaxf(1.f, static_cast<float>(ne_len)), 2.0f) * 0.5f;
+
+    // dim 20: any enemy head adjacent
+    out_s[20] = 0.f;
+    if (heads != nullptr) {
+        for (int j = 0; j < n_snakes; j++) {
+            if (j == my_idx) continue;
+            int8_t ehr, ehc, etr, etc; uint16_t elen;
+            if (!vd5_unpack_head(heads, j, ehr, ehc, etr, etc, elen)) continue;
+            if (abs(static_cast<int>(ehr) - static_cast<int>(hr)) +
+                abs(static_cast<int>(ehc) - static_cast<int>(hc)) == 1) {
+                out_s[20] = 1.f; break;
+            }
+        }
+    }
+
+    // dims 21-24: h2h threat per direction (enemy head within 1 step AND >= my length)
+    for (int a = 0; a < 4; a++) {
+        int8_t nx_r = static_cast<int8_t>(hr + VD5_DR[a]);
+        int8_t nx_c = static_cast<int8_t>(hc + VD5_DC[a]);
+        out_s[21 + a] = 0.f;
+        if (heads != nullptr) {
+            for (int j = 0; j < n_snakes; j++) {
+                if (j == my_idx) continue;
+                int8_t ehr, ehc, etr, etc; uint16_t elen;
+                if (!vd5_unpack_head(heads, j, ehr, ehc, etr, etc, elen)) continue;
+                if (abs(static_cast<int>(ehr) - static_cast<int>(nx_r)) +
+                    abs(static_cast<int>(ehc) - static_cast<int>(nx_c)) == 1 &&
+                    static_cast<int>(elen) >= static_cast<int>(len)) {
+                    out_s[21 + a] = 1.f; break;
+                }
+            }
+        }
+    }
+
+    // dim 25: board crowding (alive enemies / 11)
+    out_s[25] = static_cast<float>(n_alive_e) / 11.f;
+
+    // dim 26: hunger (steps_since_food / 100, clamp [0,1])
+    out_s[26] = std::fminf(hunger, 1.0f);
 }
 
 extern "C" {
@@ -300,10 +377,11 @@ int vd5_encode(void*         h,
     for (int i = 0; i < n_snakes; i++) {
         int8_t hr, hc, tr, tc; uint16_t len;
         if (!vd5_unpack_head(heads, i, hr, hc, tr, tc, len)) {
-            // rắn chết: để nguyên out_states[i*15..] (caller tự khởi tạo)
+            // rắn chết: để nguyên out_states[i*27..] (caller tự khởi tạo)
             continue;
         }
-        vd5_encode_one(board, hr, hc, tr, tc, len, out_states + i * STATE_DIM);
+        vd5_encode_one(board, hr, hc, tr, tc, len, i, n_snakes, heads, 0.0f,
+                       out_states + i * STATE_DIM);
     }
     return 0;
 }
@@ -333,7 +411,7 @@ int vd5_step_all(void*        h,
         }
 
         float s[STATE_DIM] = {};
-        vd5_encode_one(board, hr, hc, tr, tc, len, s);
+        vd5_encode_one(board, hr, hc, tr, tc, len, i, n_snakes, heads, 0.0f, s);
 
         float q_vals[N_ACTIONS] = {};
         int best_a = hd->net->forward_inference(s, q_vals);

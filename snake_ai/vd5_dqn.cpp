@@ -109,7 +109,9 @@ static int get_arg_i(int argc, char** argv, const string& key, int def) {
 // ════════════════════════════════════════════════════════════════════════════
 struct Pos { int r, c; bool operator==(const Pos& o) const { return r == o.r && c == o.c; } };
 
-static const int STATE_DIM = 15;
+enum DeathReason : int8_t { DR_ALIVE=0, DR_WALL, DR_SELF, DR_BODY, DR_HEAD, DR_STARVE };
+
+static const int STATE_DIM = 27;  // was 15: thêm 12 chiều enemy info
 static const int N_ACTIONS = 4;              // U D L R
 static const array<Pos, 4> DELTA = {{{-1,0},{1,0},{0,-1},{0,1}}};
 static const array<char, 4> ACTION_CHAR = {'U','D','L','R'};
@@ -161,6 +163,8 @@ struct SnakeEnv {
     // nghĩa như bản cũ, áp dụng riêng cho ego.
     float space_penalty = 0.15f;
     float space_bonus   = 0.02f;
+
+    array<int, N_AGENTS> steps_since_food{};  // hunger proxy cho dim 26
 
     // Vị trí khởi tạo — COPY Y HỆT hằng số STARTS trong battle_final.py để
     // đảm bảo phân bố trạng thái ban đầu giống đấu trường thật 100%. Board
@@ -218,6 +222,7 @@ struct SnakeEnv {
         foods.clear();
         steps_taken = 0;
         alive = true;
+        steps_since_food.fill(0);
         refill_food();
         build_occ();
     }
@@ -327,10 +332,12 @@ struct SnakeEnv {
     // khớp game_step_local thật chỉ phát event ('kill', killer, victim) cho
     // va chạm thân/đầu-đầu, còn ('wall',i)/('self',i) không có killer).
     void step_all(const array<int, N_AGENTS>& actions, array<bool, N_AGENTS>& ate,
-                  array<bool, N_AGENTS>& died, array<int, N_AGENTS>& killer) {
+                  array<bool, N_AGENTS>& died, array<int, N_AGENTS>& killer,
+                  array<DeathReason, N_AGENTS>* death_reasons = nullptr) {
         array<Pos, N_AGENTS> new_head{};
         array<bool, N_AGENTS> moving{};
         for (int i = 0; i < N_AGENTS; i++) killer[i] = -1;
+        if (death_reasons) death_reasons->fill(DR_ALIVE);
         for (int i = 0; i < N_AGENTS; i++) {
             moving[i] = !snakes[i].empty() && actions[i] >= 0;
             if (moving[i]) {
@@ -346,10 +353,19 @@ struct SnakeEnv {
         for (int i = 0; i < N_AGENTS; i++) {
             if (!moving[i]) continue;
             Pos hd = new_head[i];
-            if (!in_bounds(hd)) { dead[i] = true; corpse_cells.push_back(snakes[i].front()); continue; }
+            if (!in_bounds(hd)) {
+                dead[i] = true;
+                if (death_reasons) (*death_reasons)[i] = DR_WALL;
+                corpse_cells.push_back(snakes[i].front());
+                continue;
+            }
             int n = (int)snakes[i].size();
             for (int k = 1; k < n - 1; k++) {
-                if (snakes[i][k] == hd) { dead[i] = true; break; }
+                if (snakes[i][k] == hd) {
+                    dead[i] = true;
+                    if (death_reasons) (*death_reasons)[i] = DR_SELF;
+                    break;
+                }
             }
             if (dead[i]) corpse_cells.push_back(snakes[i].front());
         }
@@ -365,7 +381,12 @@ struct SnakeEnv {
                 int limit = moving[j] ? n - 1 : n;
                 bool hit = false;
                 for (int k = 0; k < limit; k++) if (snakes[j][k] == hd) { hit = true; break; }
-                if (hit) { dead[i] = true; killer[i] = j; corpse_cells.push_back(snakes[i].front()); break; }
+                if (hit) {
+                    dead[i] = true; killer[i] = j;
+                    if (death_reasons) (*death_reasons)[i] = DR_BODY;
+                    corpse_cells.push_back(snakes[i].front());
+                    break;
+                }
             }
         }
 
@@ -378,8 +399,12 @@ struct SnakeEnv {
                 int ia = alive_moving[a], ib = alive_moving[b];
                 if (dead[ia] || dead[ib]) continue;
                 if (new_head[ia] == new_head[ib]) {
-                    dead[ia] = true; killer[ia] = ib; corpse_cells.push_back(snakes[ia].front());
-                    dead[ib] = true; killer[ib] = ia; corpse_cells.push_back(snakes[ib].front());
+                    dead[ia] = true; killer[ia] = ib;
+                    if (death_reasons) (*death_reasons)[ia] = DR_HEAD;
+                    corpse_cells.push_back(snakes[ia].front());
+                    dead[ib] = true; killer[ib] = ia;
+                    if (death_reasons) (*death_reasons)[ib] = DR_HEAD;
+                    corpse_cells.push_back(snakes[ib].front());
                 }
             }
         }
@@ -400,7 +425,13 @@ struct SnakeEnv {
             for (size_t k = 0; k < foods.size(); k++) {
                 if (foods[k] == hd) { eaten = true; foods.erase(foods.begin() + k); break; }
             }
-            if (eaten) ate[i] = true; else snakes[i].pop_back();
+            if (eaten) {
+                ate[i] = true;
+                steps_since_food[i] = 0;
+            } else {
+                snakes[i].pop_back();
+                steps_since_food[i]++;
+            }
         }
 
         // Xác chết -> mồi mới (nếu ô còn trống), rồi bổ sung cho đủ MAX_FOODS.
@@ -414,28 +445,97 @@ struct SnakeEnv {
     }
 
     // encode_state_for: bản tổng quát của encode_state, tính cho BẤT KỲ agent
-    // nào (không chỉ ego) — cần thiết để nhiều slot ML cùng học một lúc
-    // (self-play thật giữa các bản sao của chính policy đang train).
+    // nào (không chỉ ego) — 27 chiều: 15 chiều cũ + 12 chiều enemy info mới.
     array<float, STATE_DIM> encode_state_for(int agent) const {
         array<float, STATE_DIM> s{};
+        if (snakes[agent].empty()) return s;
         Pos hd = snakes[agent].front();
-        Pos food = nearest_food(hd);
+
+        // dims 0-3: danger 4 dirs
         for (int a = 0; a < 4; a++) {
             Pos nx{hd.r + DELTA[a].r, hd.c + DELTA[a].c};
             s[a] = (!in_bounds(nx) || blocked_for(agent, nx)) ? 1.f : 0.f;
         }
+
+        // dims 4-9: food direction + distance
+        Pos food = nearest_food(hd);
         s[4] = food.r < hd.r ? 1.f : 0.f;
         s[5] = food.r > hd.r ? 1.f : 0.f;
         s[6] = food.c < hd.c ? 1.f : 0.f;
         s[7] = food.c > hd.c ? 1.f : 0.f;
         s[8] = fabsf((float)(food.r - hd.r)) / board;
         s[9] = fabsf((float)(food.c - hd.c)) / board;
+
+        // dims 10-13: flood-fill 4 dirs
         for (int a = 0; a < 4; a++) {
             Pos nx{hd.r + DELTA[a].r, hd.c + DELTA[a].c};
             int space = (in_bounds(nx) && !blocked_for(agent, nx)) ? flood_fill_for(agent, nx) : 0;
             s[10 + a] = (float)space / 40.f;
         }
-        s[14] = (float)snakes[agent].size() / (float)(board * board);
+
+        // dim 14: own length
+        int my_len = (int)snakes[agent].size();
+        s[14] = (float)my_len / (float)(board * board);
+
+        // ── NEW dims 15-26 ──────────────────────────────────────────────────
+        // Find nearest enemy
+        int ne_dr = 0, ne_dc = 0, ne_dist = board * 2, ne_len = 1;
+        for (int j = 0; j < N_AGENTS; j++) {
+            if (j == agent || snakes[j].empty()) continue;
+            Pos ej = snakes[j].front();
+            int d = abs(ej.r - hd.r) + abs(ej.c - hd.c);
+            if (d < ne_dist) {
+                ne_dist = d;
+                ne_dr   = ej.r - hd.r;
+                ne_dc   = ej.c - hd.c;
+                ne_len  = (int)snakes[j].size();
+            }
+        }
+
+        // dim 15-16: nearest enemy direction (signed, normalized)
+        s[15] = (float)ne_dr / board;
+        s[16] = (float)ne_dc / board;
+
+        // dim 17: nearest enemy distance (normalized)
+        s[17] = (float)ne_dist / (float)(board * 2);
+
+        // dim 18: nearest enemy length (normalized)
+        s[18] = (float)ne_len / (float)(board * board);
+
+        // dim 19: length ratio my/enemy (capped at 2.0, /2.0 → [0,1])
+        s[19] = fminf((float)my_len / fmaxf(1.f, (float)ne_len), 2.0f) * 0.5f;
+
+        // dim 20: any enemy head adjacent (imminent h2h threat)
+        s[20] = 0.f;
+        for (int j = 0; j < N_AGENTS; j++) {
+            if (j == agent || snakes[j].empty()) continue;
+            Pos ej = snakes[j].front();
+            if (abs(ej.r - hd.r) + abs(ej.c - hd.c) == 1) { s[20] = 1.f; break; }
+        }
+
+        // dims 21-24: h2h threat per direction (enemy head within 1 step AND >= my length)
+        for (int a = 0; a < 4; a++) {
+            Pos nx{hd.r + DELTA[a].r, hd.c + DELTA[a].c};
+            s[21 + a] = 0.f;
+            for (int j = 0; j < N_AGENTS; j++) {
+                if (j == agent || snakes[j].empty()) continue;
+                Pos ej = snakes[j].front();
+                if (abs(ej.r - nx.r) + abs(ej.c - nx.c) == 1 &&
+                    (int)snakes[j].size() >= my_len) {
+                    s[21 + a] = 1.f; break;
+                }
+            }
+        }
+
+        // dim 25: board crowding (alive enemies / (N_AGENTS-1))
+        int n_alive_e = 0;
+        for (int j = 0; j < N_AGENTS; j++)
+            if (j != agent && !snakes[j].empty()) n_alive_e++;
+        s[25] = (float)n_alive_e / (float)(N_AGENTS - 1);
+
+        // dim 26: hunger (steps since last food, capped at 100)
+        s[26] = fminf((float)steps_since_food[agent] / 100.0f, 1.0f);
+
         return s;
     }
 
@@ -458,16 +558,9 @@ struct SnakeEnv {
         }
         array<bool, N_AGENTS> ate{}, died{};
         array<int, N_AGENTS> killer{};
-        step_all(actions, ate, died, killer);
+        array<DeathReason, N_AGENTS> dreasons{};
+        step_all(actions, ate, died, killer, &dreasons);
 
-        // [FIX-REWARD-KILL] battle_final.py cộng scores[kl] += REWARD_KILL (10
-        // điểm — NGANG với 1 lần ăn mồi) cho mỗi đối thủ mà kl gây chết qua va
-        // chạm thân/đầu-đầu. Bản trước hoàn toàn bỏ sót khoản này, khiến agent
-        // không có động lực RL nào để chặn/dồn đối thủ — dù đó là chiến thuật
-        // ăn điểm ngang giá trị với ăn mồi trong đấu trường thật. Cộng dồn số
-        // lần ego là killer trong bước này (đâm đầu-đầu có thể hạ nhiều rắn
-        // cùng lúc), CỘNG BẤT KỂ ego có tự chết cùng bước hay không — khớp
-        // đúng cách game_step_local phát nhiều event ('kill',...) độc lập.
         int ego_kills = 0;
         for (int i = 0; i < N_AGENTS; i++) if (died[i] && killer[i] == ego) ego_kills++;
 
@@ -475,12 +568,23 @@ struct SnakeEnv {
         bool done = false;
 
         if (died[ego]) {
-            reward = -10.f + 10.f * ego_kills; // vẫn được "công" nếu đâm đầu-đầu hạ được đối thủ cùng lúc tự chết
+            // Phân biệt loại cái chết:
+            // DR_SELF (tự đâm thân mình): penalty nặng nhất
+            // DR_WALL (đâm tường): penalty nặng
+            // DR_HEAD (head-to-head ngắn hơn): chấp nhận được
+            // DR_BODY/DR_STARVE: penalty chuẩn
+            float death_penalty;
+            switch (dreasons[ego]) {
+                case DR_SELF:  death_penalty = 15.f; break;
+                case DR_WALL:  death_penalty = 13.f; break;
+                default:       death_penalty = 10.f; break;
+            }
+            reward = -death_penalty + 15.f * ego_kills;
             done = true;
         } else {
             Pos hd_after = snakes[ego].front();
             reward = ate[ego] ? 10.f : -0.11f;
-            reward += 10.f * ego_kills;
+            reward += 15.f * ego_kills;  // tăng kill reward 10→15
             if (!ate[ego]) {
                 Pos food_after = nearest_food(hd_after);
                 int dist_after = abs(food_after.r - hd_after.r) + abs(food_after.c - hd_after.c);
@@ -1074,10 +1178,10 @@ float reward_for_agent(SnakeEnv& env, int agent, int dist_before, int space_befo
 
     if (died[agent]) {
         done_out = true;
-        return -10.f + 10.f * kills;
+        return -10.f + 15.f * kills;  // kill reward tăng 10→15
     }
     float reward = ate[agent] ? 10.f : -0.11f;
-    reward += 10.f * kills;
+    reward += 15.f * kills;  // kill reward tăng 10→15
     if (!ate[agent]) {
         Pos hd_after = env.snakes[agent].front();
         Pos food_after = env.nearest_food(hd_after);
