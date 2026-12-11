@@ -34,18 +34,18 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional, Dict
 
-# ── VD5 encoding constants — khớp vd5_capi_clean.cpp ─────────────────────────
-VD5_BOARD_SZ = 20
-VD5_FF_CAP   = 40
-STATE_DIM    = 27  # was 15: thêm 12 chiều enemy info
-N_ACTIONS    = 4
+# ── Canonical encoding constants — khớp snake_evo.cpp ────────────────────────
+BOARD_SZ  = 20     # normalize bằng training board size
+FF_CAP    = 40     # flood-fill cap
+STATE_DIM = 48     # canonical 48-dim (khớp snake_evo.cpp)
+N_ACTIONS = 4
 DR = [-1, 1, 0, 0]   # Up Down Left Right (internal row/col delta)
 DC = [0, 0, -1, 1]
 BS_DX = {"up": 0, "down":  0, "left": -1, "right": 1}
 BS_DY = {"up": 1, "down": -1, "left":  0, "right": 0}
 DIRS = ["up", "down", "left", "right"]
 
-# ── Pure-Python VD5DQN01 model ────────────────────────────────────────────────
+# ── Pure-Python VD5DQN01 model (backward compat) ─────────────────────────────
 
 class VD5Model:
     def __init__(self, path: str, label: str = "RL"):
@@ -60,9 +60,10 @@ class VD5Model:
                 W  = list(struct.unpack(f"<{nw}f",    f.read(nw * 4)))
                 b  = list(struct.unpack(f"<{out_d}f", f.read(out_d * 4)))
                 self.layers.append((in_d, out_d, W, b))
+        self.state_dim = self.layers[0][0]
 
     def forward(self, state: List[float]) -> Tuple[int, List[float]]:
-        x = list(state)
+        x = list(state[:self.state_dim])
         for idx, (in_d, out_d, W, b) in enumerate(self.layers):
             y = list(b)
             for o in range(out_d):
@@ -76,10 +77,73 @@ class VD5Model:
         return best, x
 
 
+# ── EvoModel: SNKEVO1 format (.evo files from snake_evo) ─────────────────────
+
+class EvoModel:
+    """
+    Load snake_evo .evo files (SNKEVO1 format).
+    Layout: SNKEVO1\x00 (8B) + EVO1 (4B) + 4× DenseLayer(in,out,W,b).
+    Dùng enc1→ReLU→enc2→ReLU→policy_head để inference.
+    """
+
+    def __init__(self, path: str, label: str = "EvoRL"):
+        self.label      = label
+        self.net_layers = []
+        self.state_dim  = STATE_DIM
+        with open(path, "rb") as f:
+            magic = f.read(8)
+            if magic[:7] != b"SNKEVO1":
+                raise ValueError(f"Model không hợp lệ (magic={magic!r}): {path}")
+            net_magic = f.read(4)
+            if net_magic != b"EVO1":
+                raise ValueError(f"Net magic không hợp lệ ({net_magic!r}): {path}")
+
+            def read_layer():
+                in_d, out_d = struct.unpack("<ii", f.read(8))
+                nw = in_d * out_d
+                W = list(struct.unpack(f"<{nw}f",    f.read(nw * 4)))
+                b = list(struct.unpack(f"<{out_d}f", f.read(out_d * 4)))
+                return in_d, out_d, W, b
+
+            enc1 = read_layer()
+            enc2 = read_layer()
+            phd  = read_layer()  # policy_head
+            # value_head không cần cho action selection
+            self.state_dim  = enc1[0]
+            self.net_layers = [enc1, enc2, phd]
+
+    def forward(self, state: List[float]) -> Tuple[int, List[float]]:
+        x = list(state[:self.state_dim])
+        for idx, (in_d, out_d, W, b) in enumerate(self.net_layers):
+            y = list(b)
+            for o in range(out_d):
+                base = o * in_d
+                acc  = 0.0
+                for i in range(in_d):
+                    acc += W[base + i] * x[i]
+                y[o] += acc
+            x = [max(0.0, v) for v in y] if idx < len(self.net_layers) - 1 else y
+        best = max(range(len(x)), key=lambda i: x[i])
+        return best, x
+
+
+def _load_model(path: str, label: str = "RL"):
+    """Auto-detect format."""
+    with open(path, "rb") as f:
+        magic = f.read(8)
+    if magic == b"SNKEVO1\x00":
+        return EvoModel(path, label=label)
+    elif magic == b"VD5DQN01":
+        return VD5Model(path, label=label)
+    else:
+        raise ValueError(f"Unknown model format (magic={magic!r}): {path}")
+
+
 # ── State encoding ────────────────────────────────────────────────────────────
 
 def _flood_fill(board: List[List[int]], sr: int, sc: int,
                 tr: int, tc: int, H: int, W: int) -> int:
+    """BFS flood-fill; tail (tr,tc) không chặn."""
     def blocked(r: int, c: int) -> bool:
         if r < 0 or r >= H or c < 0 or c >= W: return True
         if board[r][c] == 1 and not (r == tr and c == tc): return True
@@ -88,7 +152,7 @@ def _flood_fill(board: List[List[int]], sr: int, sc: int,
     vis = {(sr, sc)}
     q   = deque([(sr, sc)])
     cnt = 0
-    while q and cnt < VD5_FF_CAP:
+    while q and cnt < FF_CAP:
         r, c = q.popleft(); cnt += 1
         for i in range(4):
             nr, nc = r + DR[i], c + DC[i]
@@ -97,77 +161,172 @@ def _flood_fill(board: List[List[int]], sr: int, sc: int,
     return cnt
 
 
-def encode_vd5(board: List[List[int]], H: int, W: int,
-               hr: int, hc: int, tr: int, tc: int, length: int,
-               enemy_heads: Optional[List[Tuple[int, int, int]]] = None) -> List[float]:
-    """State 27 chiều khớp C++ vd5_encode_one (27-dim). Dùng hằng số normalize của training.
-    enemy_heads: list of (row, col, length) của từng rắn địch còn sống, hoặc None."""
+def encode_state_48(board: List[List[int]], H: int, W: int,
+                    hr: int, hc: int, tr: int, tc: int, length: int,
+                    health: int = 100,
+                    enemy_heads: Optional[List[Tuple[int, int, int]]] = None,
+                    turn: int = 0) -> List[float]:
+    """
+    Canonical 48-dim state encoder — khớp encode_state_for() trong snake_evo.cpp.
+    board[r][c]: 0=empty, 1=body, 2=food.
+    enemy_heads: list of (row, col, length) của từng rắn địch còn sống.
+    health: health của rắn ta (0-100).
+    """
+    if enemy_heads is None:
+        enemy_heads = []
+
     def blocked(r: int, c: int) -> bool:
         if r < 0 or r >= H or c < 0 or c >= W: return True
         if board[r][c] == 1 and not (r == tr and c == tc): return True
         return False
 
     s = [0.0] * STATE_DIM
+
+    # dims 0-3: danger UDLR
     for i in range(4):
         s[i] = 1.0 if blocked(hr + DR[i], hc + DC[i]) else 0.0
 
+    # Tìm mồi gần nhất
     fr, fc, best_d = H // 2, W // 2, 10**9
+    food_count = 0
     for r in range(H):
         for c in range(W):
             if board[r][c] == 2:
+                food_count += 1
                 d = abs(r - hr) + abs(c - hc)
                 if d < best_d:
                     best_d = d; fr, fc = r, c
 
+    # dims 4-7: food direction flags UDLR
     s[4] = 1.0 if fr < hr else 0.0
     s[5] = 1.0 if fr > hr else 0.0
     s[6] = 1.0 if fc < hc else 0.0
     s[7] = 1.0 if fc > hc else 0.0
-    s[8] = abs(fr - hr) / VD5_BOARD_SZ
-    s[9] = abs(fc - hc) / VD5_BOARD_SZ
 
+    # dims 8-9: food distance (normalized)
+    s[8] = abs(fr - hr) / BOARD_SZ
+    s[9] = abs(fc - hc) / BOARD_SZ
+
+    # dims 10-13: flood-fill space UDLR
     for i in range(4):
         nr, nc = hr + DR[i], hc + DC[i]
         s[10 + i] = (0.0 if blocked(nr, nc)
-                     else _flood_fill(board, nr, nc, tr, tc, H, W) / VD5_FF_CAP)
-    s[14] = length / (VD5_BOARD_SZ * VD5_BOARD_SZ)
+                     else _flood_fill(board, nr, nc, tr, tc, H, W) / FF_CAP)
 
-    # ── NEW dims 15-26: enemy info ──────────────────────────────────────────
-    ne_dr, ne_dc, ne_dist, ne_len, n_alive_e = 0, 0, VD5_BOARD_SZ * 2, 1, 0
+    # dim 14: my_len / BOARD_SZ²
+    s[14] = length / (BOARD_SZ * BOARD_SZ)
+
+    # dims 15-19: nearest enemy info
+    n_enemies = len(enemy_heads)
     if enemy_heads:
-        for (ehr, ehc, elen) in enemy_heads:
-            n_alive_e += 1
-            d = abs(ehr - hr) + abs(ehc - hc)
-            if d < ne_dist:
-                ne_dist = d; ne_dr = ehr - hr; ne_dc = ehc - hc; ne_len = elen
-    # dim 15-16: nearest enemy direction (signed, normalized)
-    s[15] = ne_dr / VD5_BOARD_SZ
-    s[16] = ne_dc / VD5_BOARD_SZ
-    # dim 17: nearest enemy distance
-    s[17] = ne_dist / (VD5_BOARD_SZ * 2)
-    # dim 18: nearest enemy length
-    s[18] = ne_len / (VD5_BOARD_SZ * VD5_BOARD_SZ)
-    # dim 19: length ratio
-    s[19] = min(length / max(1, ne_len), 2.0) * 0.5
+        sorted_enemies = sorted(enemy_heads, key=lambda e: abs(e[0] - hr) + abs(e[1] - hc))
+    else:
+        sorted_enemies = []
+
+    if sorted_enemies:
+        ehr, ehc, elen = sorted_enemies[0]
+        ne_dr   = ehr - hr
+        ne_dc   = ehc - hc
+        ne_dist = abs(ne_dr) + abs(ne_dc)
+        s[15] = ne_dr   / BOARD_SZ
+        s[16] = ne_dc   / BOARD_SZ
+        s[17] = ne_dist / (BOARD_SZ * 2)
+        s[18] = elen    / (BOARD_SZ * BOARD_SZ)
+        s[19] = min(length / max(1, elen), 2.0) * 0.5
+    else:
+        s[15] = s[16] = 0.0
+        s[17] = 1.0
+        s[18] = s[19] = 0.0
+
     # dim 20: any enemy head adjacent
     s[20] = 0.0
-    if enemy_heads:
-        for (ehr, ehc, elen) in enemy_heads:
-            if abs(ehr - hr) + abs(ehc - hc) == 1:
-                s[20] = 1.0; break
-    # dims 21-24: h2h threat per direction
+    for ehr, ehc, _ in enemy_heads:
+        if abs(ehr - hr) + abs(ehc - hc) == 1:
+            s[20] = 1.0; break
+
+    # dims 21-24: dangerous move UDLR (larger enemy adjacent to that cell)
     for i in range(4):
         nr, nc = hr + DR[i], hc + DC[i]
         s[21 + i] = 0.0
-        if enemy_heads:
-            for (ehr, ehc, elen) in enemy_heads:
-                if abs(ehr - nr) + abs(ehc - nc) == 1 and elen >= length:
-                    s[21 + i] = 1.0; break
-    # dim 25: board crowding
-    s[25] = n_alive_e / 11.0
-    # dim 26: hunger (không có thông tin này trong arena, để 0)
-    s[26] = 0.0
+        for ehr, ehc, elen in enemy_heads:
+            if abs(ehr - nr) + abs(ehc - nc) <= 1 and elen >= length:
+                s[21 + i] = 1.0; break
+
+    # dim 25: fraction enemies alive
+    s[25] = n_enemies / 11.0
+
+    # dim 26: health / 100
+    s[26] = health / 100.0
+
+    # dims 27-34: 2nd and 3rd nearest enemy (dist, dr, dc, len_ratio) × 2
+    for rank in range(1, 3):
+        base = 27 + (rank - 1) * 4
+        if rank < len(sorted_enemies):
+            ehr, ehc, elen = sorted_enemies[rank]
+            d = abs(ehr - hr) + abs(ehc - hc)
+            s[base]     = d / (BOARD_SZ * 2)
+            s[base + 1] = (ehr - hr) / BOARD_SZ
+            s[base + 2] = (ehc - hc) / BOARD_SZ
+            s[base + 3] = min(length / max(1, elen), 2.0) * 0.5
+        else:
+            s[base] = 1.0
+            s[base + 1] = s[base + 2] = s[base + 3] = 0.0
+
+    # dims 35-38: food competition UDLR
+    for i in range(4):
+        nr, nc = hr + DR[i], hc + DC[i]
+        if blocked(nr, nc):
+            s[35 + i] = 0.0; continue
+        my_dist = abs(fr - nr) + abs(fc - nc)
+        competition = 0.0
+        for ehr, ehc, _ in enemy_heads:
+            if abs(ehr - fr) + abs(ehc - fc) < my_dist:
+                competition = 1.0; break
+        s[35 + i] = competition
+
+    # dims 39-42: deep space lookahead
+    for i in range(4):
+        nr, nc = hr + DR[i], hc + DC[i]
+        if blocked(nr, nc):
+            s[39 + i] = 0.0; continue
+        nr2, nc2 = nr + DR[i], nc + DC[i]
+        if blocked(nr2, nc2):
+            s[39 + i] = _flood_fill(board, nr, nc, tr, tc, H, W) / FF_CAP
+        else:
+            s[39 + i] = _flood_fill(board, nr2, nc2, tr, tc, H, W) / FF_CAP
+
+    # dim 43: total board occupation
+    total_cells = H * W
+    body_cells  = sum(1 for r in range(H) for c in range(W) if board[r][c] == 1)
+    s[43] = body_cells / max(1, total_cells)
+
+    # dim 44: my_len / avg_enemy_len
+    if enemy_heads:
+        avg_elen = sum(e[2] for e in enemy_heads) / len(enemy_heads)
+        s[44] = min(length / max(1, avg_elen), 3.0) / 3.0
+    else:
+        s[44] = 1.0
+
+    # dim 45: food density
+    s[45] = food_count / max(1, total_cells)
+
+    # dim 46: game progress
+    s[46] = min(turn / 500.0, 1.0)
+
+    # dim 47: head-to-tail distance
+    if tr >= 0 and tc >= 0:
+        s[47] = (abs(hr - tr) + abs(hc - tc)) / (BOARD_SZ * 2)
+    else:
+        s[47] = 0.0
+
     return s
+
+
+# Alias cũ để không break các nơi dùng encode_vd5
+def encode_vd5(board, H, W, hr, hc, tr, tc, length,
+               enemy_heads=None, health=100, turn=0):
+    return encode_state_48(board, H, W, hr, hc, tr, tc, length,
+                           health=health, enemy_heads=enemy_heads, turn=turn)
 
 
 # ── Battlesnake game engine ───────────────────────────────────────────────────
@@ -526,21 +685,24 @@ class TailBot(BotBase):
 
 
 class RLBot(BotBase):
-    """VD5 RL agent với Python inference."""
+    """RL agent — hỗ trợ cả VD5DQN01 (cũ) và SNKEVO1 (.evo) models."""
     is_rl = True
 
     def __init__(self, model_path: str, label: Optional[str] = None):
-        self.model = VD5Model(model_path, label=label or os.path.basename(model_path))
+        self.model = _load_model(model_path, label=label or os.path.basename(model_path))
         self.name  = label or os.path.basename(model_path)
 
     def choose(self, gs: dict) -> str:
-        board = gs["board"]
-        you   = gs["you"]
-        W, H  = board["width"], board["height"]
-        head  = you["head"]
-        body  = you["body"]
-        tail  = body[-1]
+        board    = gs["board"]
+        you      = gs["you"]
+        W, H     = board["width"], board["height"]
+        head     = you["head"]
+        body     = you["body"]
+        tail     = body[-1]
+        health   = you.get("health", 100)
+        turn     = gs.get("turn", 0)
         just_ate = len(body) >= 2 and body[-1] == body[-2]
+        you_id   = you.get("id", "")
 
         grid = [[0] * W for _ in range(H)]
         for f in board["food"]:
@@ -555,7 +717,19 @@ class RLBot(BotBase):
         tr = (H-1) - tail["y"]; tc = tail["x"]
         if just_ate: tr, tc = -1, -1
 
-        state   = encode_vd5(grid, H, W, hr, hc, tr, tc, len(body))
+        # Collect enemy heads
+        enemy_heads = []
+        for sn in board["snakes"]:
+            if sn.get("id", "") == you_id:
+                continue
+            eh   = sn["head"]
+            ehr  = (H-1) - eh["y"]
+            ehc  = eh["x"]
+            elen = sn.get("length", len(sn.get("body", [])))
+            enemy_heads.append((ehr, ehc, elen))
+
+        state  = encode_state_48(grid, H, W, hr, hc, tr, tc, len(body),
+                                 health=health, enemy_heads=enemy_heads, turn=turn)
         best_a, q_vals = self.model.forward(state)
 
         def blocked(r, c):
