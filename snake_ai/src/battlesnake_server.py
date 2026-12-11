@@ -31,6 +31,9 @@ except ImportError:
 
 app = Flask(__name__)
 
+from tail_chaser import tail_bp  # noqa: E402
+app.register_blueprint(tail_bp)
+
 # ── Appearance ────────────────────────────────────────────────────────────────
 SNAKE_COLOR   = "#FF6B00"
 SNAKE_HEAD    = "default"
@@ -475,6 +478,58 @@ def parse_gamestate(gs: dict):
     return grid, H, W, hr, hc, tr, tc, len(body), health, enemy_heads, turn
 
 
+# ── Safety filter ─────────────────────────────────────────────────────────────
+
+BS_DELTA = [(0, 1), (0, -1), (-1, 0), (1, 0)]  # up, down, left, right (x,y)
+
+
+def occupied_next(gs):
+    """Ô bị chiếm ở lượt kế. Đuôi MỌI rắn rút đi, trừ khi đuôi đang chồng."""
+    occ = set()
+    for sn in gs["board"]["snakes"]:
+        body = [(p["x"], p["y"]) for p in sn["body"]]
+        occ.update(body)
+        if len(body) >= 2 and body[-1] != body[-2]:
+            occ.discard(body[-1])
+    return occ
+
+
+def area_from(start, occ, W, H, cap):
+    """BFS đếm số ô đi tới được từ start, dừng ở cap."""
+    seen = {start}
+    q = deque([start])
+    while q and len(seen) < cap:
+        x, y = q.popleft()
+        for dx, dy in BS_DELTA:
+            n = (x + dx, y + dy)
+            if 0 <= n[0] < W and 0 <= n[1] < H and n not in occ and n not in seen:
+                seen.add(n)
+                q.append(n)
+    return len(seen)
+
+
+def allowed_actions(gs):
+    """Chỉ loại nước CHẮC CHẾT: tường, thân, và ngõ cụt không đủ chỗ cho thân."""
+    W, H = gs["board"]["width"], gs["board"]["height"]
+    you = gs["you"]
+    hx, hy = you["head"]["x"], you["head"]["y"]
+    length = you.get("length", len(you["body"]))
+    occ = occupied_next(gs)
+    safe, area = [], {}
+    for i, (dx, dy) in enumerate(BS_DELTA):
+        c = (hx + dx, hy + dy)
+        if 0 <= c[0] < W and 0 <= c[1] < H and c not in occ:
+            safe.append(i)
+            area[i] = area_from(c, occ, W, H, cap=2 * length)
+    if not safe:
+        return [], area
+    roomy = [i for i in safe if area[i] >= length]
+    if roomy:
+        return roomy, area
+    best = max(area[i] for i in safe)
+    return [i for i in safe if area[i] == best], area
+
+
 # ── Flask routes ──────────────────────────────────────────────────────────────
 
 @app.route("/")
@@ -499,21 +554,15 @@ def move():
     gs = request.get_json(force=True)
     grid, H, W, hr, hc, tr, tc, length, health, enemy_heads, turn = parse_gamestate(gs)
 
-    def blocked(r: int, c: int) -> bool:
-        if r < 0 or r >= H or c < 0 or c >= W:
-            return True
-        if grid[r][c] == 1 and not (r == tr and c == tc):
-            return True
-        return False
-
-    safe = [i for i in range(N_ACTIONS) if not blocked(hr + DR[i], hc + DC[i])]
+    allowed, area = allowed_actions(gs)
 
     if MODEL is None:
-        # Fallback heuristic: pick safe move với flood-fill lớn nhất
-        if not safe:
+        # Fallback heuristic: pick allowed move với area lớn nhất
+        if not allowed:
             return jsonify({"move": "up", "shout": "trapped!"})
-        best = max(safe, key=lambda i: flood_fill(grid, hr+DR[i], hc+DC[i], tr, tc, H, W))
-        return jsonify({"move": ACTION_STR[best], "shout": "heuristic"})
+        best = max(allowed, key=lambda i: area.get(i, 0))
+        return jsonify({"move": ACTION_STR[best],
+                        "shout": f"heuristic ok={len(allowed)}/4 area={area.get(best,0)}"})
 
     # Encode 48-dim state
     state = encode_state_48(
@@ -523,18 +572,17 @@ def move():
         turn=turn,
     )
 
-    # Nếu model VD5DQN01 thì chỉ dùng state[:15]
     best_a, q = MODEL.forward(state)
 
-    # Ưu tiên action tốt nhất của model; fallback sang safe action có Q cao nhất
-    if best_a in safe:
+    # Ưu tiên action tốt nhất của model nếu nằm trong allowed
+    if best_a in allowed:
         chosen = best_a
-    elif safe:
-        chosen = max(safe, key=lambda i: q[i])
+    elif allowed:
+        chosen = max(allowed, key=lambda i: q[i])
     else:
         chosen = best_a  # all moves unsafe — let it die gracefully
 
-    shout = f"Q={q[chosen]:.2f} safe={len(safe)}/4 h={health}"
+    shout = f"Q={q[chosen]:.2f} ok={len(allowed)}/4 area={area.get(chosen,0)} h={health}"
     return jsonify({"move": ACTION_STR[chosen], "shout": shout})
 
 
