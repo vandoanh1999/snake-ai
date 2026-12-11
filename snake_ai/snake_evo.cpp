@@ -1486,11 +1486,14 @@ void mode_evo_train(int argc, char** argv) {
         agent.update_stats(ep_r, food_eff, surv_rate);
 
         // Novelty score + MAP-Elites insert
-        float novelty = pop.novelty_archive.novelty(food_eff, surv_rate);
-        pop.novelty_archive.add(food_eff, surv_rate);
+        // Use EMA stats (not single-traj) for behavioral descriptors — better diversity
+        float bc_x = agent.avg_food;      // EMA food_eff across episodes
+        float bc_y = agent.avg_survival;  // EMA survival rate across episodes
+        float novelty = pop.novelty_archive.novelty(bc_x, bc_y);
+        pop.novelty_archive.add(bc_x, bc_y);
         // Fitness = food + survival + novelty bonus
         float fit = traj.foods_eaten + 0.1f*surv_rate + 0.05f*novelty;
-        pop.archive.try_insert(agent.net, fit, food_eff, surv_rate);
+        pop.archive.try_insert(agent.net, fit, bc_x, bc_y);
         meta_ctrl.record_fitness(agent_idx, fit);
 
         // Write to journal
