@@ -97,9 +97,10 @@ def run_duel(path_a: str, path_b: str, episodes: int) -> dict:
       Duel: A_wins=NNN B_wins=NNN draws=NNN
     Returns {"a_wins": int, "b_wins": int, "draws": int, "episodes": int}
     """
-    snake_evo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snake_evo")
+    # binary at repo root (one level above tools/)
+    snake_evo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "snake_evo")
+    snake_evo = os.path.normpath(snake_evo)
     if not os.path.isfile(snake_evo):
-        # Try PATH
         snake_evo = "snake_evo"
 
     cmd = [snake_evo, "evo_duel", path_a, path_b, f"--episodes={episodes}"]

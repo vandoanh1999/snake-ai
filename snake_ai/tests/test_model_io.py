@@ -11,11 +11,10 @@ import json
 import tempfile
 import shutil
 
-# Add snake_ai to path
-SNAKE_AI_DIR = os.path.join(os.path.dirname(__file__), '..')
-sys.path.insert(0, SNAKE_AI_DIR)
+REPO_ROOT = os.path.join(os.path.dirname(__file__), '..')
+sys.path.insert(0, os.path.join(REPO_ROOT, 'src'))
 
-SNAKE_EVO_BIN = os.path.join(SNAKE_AI_DIR, 'snake_evo')
+SNAKE_EVO_BIN = os.path.join(REPO_ROOT, 'snake_evo')
 
 
 def skip_if_no_binary():

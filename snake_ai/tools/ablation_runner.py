@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse, json, os, re, subprocess, sys, time
 from pathlib import Path
 
-BASE = Path(__file__).parent
+BASE = Path(__file__).parent.parent  # repo root
 EVO_BIN = BASE / "snake_evo"
 RESULTS_FILE = BASE / "logs" / "ablation_results.json"
 

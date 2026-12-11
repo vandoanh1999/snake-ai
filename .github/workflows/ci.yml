@@ -4,24 +4,11 @@ on: [push, pull_request]
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: snake_ai
     steps:
       - uses: actions/checkout@v4
-
-      - name: Build snake_evo
-        working-directory: snake_ai
-        run: |
-          g++ -O2 -std=c++17 snake_evo.cpp -o snake_evo
-
-      - name: Smoke training
-        working-directory: snake_ai
-        run: |
-          ./snake_evo evo_train --pop=2 --episodes=200 --eval_every=100 \
-            --log_every=100 --pbt_every=100 --out_dir=/tmp/ci_model
-
-      - name: Export model
-        working-directory: snake_ai
-        run: |
-          ./snake_evo evo_export /tmp/ci_model/best.evo --out=/tmp/ci_model/best.json
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -29,10 +16,16 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python dependencies
-        run: |
-          pip install pytest flask
+        run: pip install -r requirements.txt
 
-      - name: Python tests
-        working-directory: snake_ai
-        run: |
-          python -m pytest tests/ -v --tb=short
+      - name: Build snake_evo
+        run: make build CXX=g++ CXXFLAGS="-O2 -std=c++17"
+
+      - name: Smoke training (200 eps)
+        run: make smoke
+
+      - name: Export model to JSON
+        run: ./snake_evo evo_export models/ci_smoke/best.evo
+
+      - name: Python tests (encoding + model I/O)
+        run: make test

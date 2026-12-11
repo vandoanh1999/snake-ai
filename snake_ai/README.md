@@ -1,216 +1,163 @@
-# Snake AI — Deep Q-Network from Scratch on Android ARM64
+# Snake AI — Population-Based RL from Scratch on Android ARM64
 
-**Author**: VANDOANH (Doanh Van Pham) · Đồng Nai, Vietnam · 2025–2026
+**Author**: Doanh Van Pham (vandoanh1999) · Vietnam · 2025–2026  
+**Stack**: C++17 · Python 3.11 · No ML frameworks — everything implemented from scratch
 
-A complete Deep Reinforcement Learning system for multi-agent Snake, built **entirely in C++ without any ML framework**, running on a Snapdragon 7+ Gen 2 smartphone.
+A complete multi-agent Snake AI system built without PyTorch or TensorFlow — forward pass,
+backpropagation, Adam optimizer, PPO, MAP-Elites, and MCTS all hand-coded in C++, running
+on a Snapdragon 7+ Gen 2 smartphone.
 
 ---
 
-## Why This Project Exists
+## Quickstart (3 commands)
 
-Most RL tutorials use PyTorch or TensorFlow. I wanted to understand what actually happens inside — so I wrote the entire DQN engine from scratch: forward pass, backpropagation, Adam optimizer, experience replay, target network, and EWC regularization. All in C++. All running on my phone.
+```bash
+make build                 # compile C++ engine (~5s)
+make demo                  # download pretrained model, benchmark vs greedy
+make test                  # run all tests (encoding + model I/O)
+```
+
+**Expected demo output:**
+```
+║  PPO-policy   avg_r=8.08   win%=0
+║  PPO+MCTS20   avg_r=9.13   win%=0
+║  greedy-flood avg_r=5.42   win%=1
+║  random       avg_r=-0.57  win%=2
+```
+
+PPO beats greedy flood by **+49%** after only 10k training episodes.
+
+---
+
+## Architecture
+
+### Training Algorithm: PPO
+
+- Proximal Policy Optimization with clipped objective (ε=0.2)
+- GAE advantage estimation (γ=0.97, λ=0.95)
+- 4 mini-epochs per trajectory, batch size 8
+- Trajectory length: 128 steps (full episode coverage)
+
+### Population-Based Training (PBT)
+
+- 16 parallel agents with diversified hyperparameters
+- Bottom 25% replaced by top 25% every 500 episodes + perturbation ×U(0.8,1.2)
+- MetaController: per-agent LR/entropy adaptation based on fitness trend
+
+### MAP-Elites Archive
+
+- 10×10 behavioral diversity grid
+- Descriptors: food efficiency (BC_x) × survival rate (BC_y)
+- Novelty bonus via k-NN (k=5) on behavioral descriptor history
+- Archive used as opponent pool for self-play curriculum
+
+### 48-Dimensional State Space
+
+| Dims | Feature |
+|------|---------|
+| 0–3  | Danger flags UDLR (wall/body/enemy) |
+| 4–9  | Food direction (4 flags + 2 distances) |
+| 10–13 | Flood-fill space UDLR |
+| 14   | My length / board² |
+| 15–20 | Nearest enemy (pos, dist, length ratio, head-adjacent flag) |
+| 21–24 | Dangerous move flags (move leads into larger enemy) |
+| 25   | Fraction of enemies alive |
+| 26   | Starvation signal |
+| 27–34 | 2nd and 3rd nearest enemies |
+| 35–38 | Food competition UDLR |
+| 39–42 | Deep lookahead space (flood from 2 steps UDLR) |
+| 43–47 | Board meta-features (occupation, length ratio, food density, progress) |
+
+### World Model + MCTS
+
+- World model: 52→128→128→{48 delta + 3 aux classifiers}
+- MCTS: UCB selection, policy head rollouts, value head backprop
+- Provides +13% improvement over pure policy at test time
 
 ---
 
 ## Results
 
-### Evolution Across Generations (200 games per matchup, verified)
+### PPO vs Greedy Flood (100 episodes, `make demo`)
 
-| Agent     | vs Random | vs Hungry BFS | vs Defensive FF |
-|-----------|----------:|-------------:|----------------:|
-| gen6      |     47.0% |        12.0% |           6.0%  |
-| gen7      |     72.5% |        17.5% |          15.5%  |
-| gen8      |     63.0% |        29.5% |          29.5%  |
-| gen9      |     79.0% |        32.0% |          33.5%  |
-| alpha     |     83.0% |        34.5% |          35.0%  |
-| dqn_best  |     91.0% |        28.0% |          24.5%  |
+| Agent | avg_reward | win% | trained_on |
+|-------|-----------|------|------------|
+| **PPO policy** | **8.08** | 0% | 10k eps |
+| PPO + MCTS20 | 9.13 | 0% | 10k eps |
+| Greedy flood | 5.42 | 1% | — |
+| Random | -0.57 | 2% | — |
 
-**gen9 beats gen6 head-to-head by 81%** — clear evidence of multi-generation learning.
+**Reward scale**: +1 food, -1 death, -0.01/step, +1 kill
 
-### Cross-Generation Win-Rate Matrix (200 games, 1v1)
+### Reward Function History
 
-```
-           gen6   gen7   gen8   gen9
-gen6         —   15.0%  41.0%  18.0%
-gen7      83.0%     —   34.0%  25.0%
-gen8      58.0%  41.5%     —   34.5%
-gen9      81.0%  56.0%  44.0%     —
-```
-
-gen9 is the strongest of all generations, winning 81% vs gen6 and 56% vs gen7.
-
-### Inference Speed (Snapdragon 7+ Gen 2)
-
-| Method            | Latency/agent | Throughput   |
-|-------------------|:-------------:|:------------:|
-| subprocess pipe   | ~12 ms        | 83 agents/s  |
-| ctypes + C lib    | ~0.009 ms     | 111,000 /s   |
-| **Speedup**       | **1,370×**    |              |
+The original complex reward (food=+15, kill=+25, distance shaping) needed **200k episodes**
+to match greedy (131.93 vs 131.71). The simplified reward converges to beat greedy in
+**10k episodes** — 20× faster. See [docs/REWARD_FIX.md](docs/REWARD_FIX.md).
 
 ---
 
-## Technical Architecture
-
-```
-┌─────────────────────────────────────────────────────┐
-│                    vd5_dqn.cpp (C++)                │
-│                                                     │
-│  State Encoder (27-dim)                             │
-│  ├─ danger[4]        : wall/body collision per dir  │
-│  ├─ food_dir[4]      : food direction flags         │
-│  ├─ food_dist[2]     : normalized Manhattan dist    │
-│  ├─ flood_fill[4]    : open space per dir (cap=40)  │
-│  ├─ length[1]        : normalized snake length      │
-│  └─ enemy_info[12]   : nearest enemy pos/dist/len   │
-│                                                     │
-│  QNetwork: 27 → 64 → 64 → 4 (ReLU, Linear out)     │
-│                                                     │
-│  Training:                                          │
-│  ├─ Experience Replay  (50K buffer)                 │
-│  ├─ Target Network     (sync every 500 steps)       │
-│  ├─ Batch Gradient     (avg over batch, 1 Adam step)│
-│  ├─ Epsilon-greedy     (1.0 → 0.05 over 3000 ep)   │
-│  └─ EWC Regularization (anti-forgetting on finetune)│
-└─────────────────────────────────────────────────────┘
-         │  compile → libvd5.so + vd5_dqn binary
-         ▼
-┌─────────────────────────────────────────────────────┐
-│                    Python layer                     │
-│  ├─ battlesnake_arena.py  : game engine + bots      │
-│  ├─ tournament_evolution.py : cross-gen benchmark   │
-│  ├─ league_runner.py      : continual self-play     │
-│  └─ battle_final.py       : 12-snake visualization  │
-└─────────────────────────────────────────────────────┘
-```
-
-### C++ Engine — What I Implemented Without Any Library
-
-- **MLP forward pass** — matrix multiply with ReLU/Linear activations
-- **Backpropagation** — manual chain rule, gradient accumulation across batch
-- **Adam optimizer** — bias-corrected moment estimates, per-weight learning rate
-- **Experience Replay** — circular buffer, uniform sampling
-- **Target Network** — periodic hard copy to stabilize Q-learning
-- **EWC (Elastic Weight Consolidation)** — Fisher information penalty to prevent catastrophic forgetting during fine-tuning
-- **Wilson 95% CI** — statistically sound model promotion (not just raw win rate)
-- **Flood-fill** — O(N) open-space estimation for state encoding
-
----
-
-## Multi-Agent Arena
-
-`battle_final.py` runs a 12-snake arena with curses visualization:
-
-```
-┌──────────────────────────────────────────────────┐
-│  6 × DQN agents  vs  6 × heuristic bots          │
-│  Scoring: +1 kill, +3 last survivor              │
-│  Board: 20×20, Battlesnake Standard rules        │
-└──────────────────────────────────────────────────┘
-```
-
-Collision rules are **1:1 compatible with official Battlesnake Standard**:
-- Wall + self-collision
-- Body collision (tail-gap edge case handled correctly)
-- Head-to-head (longer snake wins, equal → both die)
-
----
-
-## Continual Self-Play League
-
-`league_runner.py` automatically evolves agents without manual intervention:
-
-```bash
-python league_runner.py --start_gen 9 --max_gen 15 --train_episodes 5000
-```
-
-Each cycle:
-1. Fine-tune challenger from current champion
-2. Duel: 200 games, Wilson 95% lower bound > 50% → promote
-3. Save promoted agent as `models/gen{N}/agent_a.bin`
-4. Repeat
-
----
-
-## Project Structure
+## Repository Structure
 
 ```
 snake_ai/
-├── vd5_dqn.cpp              # DQN engine (C++, ~1500 lines)
-├── vd5_capi_clean.cpp        # C-API export (ctypes bridge)
-├── libvd5.so                 # Compiled shared library (ARM64)
-├── vd5_dqn                   # Compiled binary (ARM64)
-├── battlesnake_arena.py      # Python game engine + reference bots
-├── tournament_evolution.py   # Cross-gen benchmark script
-├── league_runner.py          # Continual self-play league
-├── battle_final.py           # 12-snake curses visualization
-├── dqn_agent.py              # ctypes bridge for fast inference
-├── models/
-│   ├── gen6/  agent_a..j.bin
-│   ├── gen7/  agent_a..f.bin
-│   ├── gen8/  agent_a..f.bin
-│   └── gen9/  agent_a..f.bin  ← current champion
-└── data/
-    ├── tournament_results.json
-    └── league_history.json
+├── src/
+│   ├── snake_evo.cpp          # C++ engine (PPO, PBT, MAP-Elites, MCTS)
+│   ├── battlesnake_server.py  # Flask server for Battlesnake API
+│   ├── battlesnake_arena.py   # Local arena for 1v1 testing
+│   └── battle_final.py        # Clean battle logic (no sabotage/demo hacks)
+├── tests/
+│   ├── test_encoding.py       # 24 tests locking encoder to 48-dim contract
+│   └── test_model_io.py       # 5 tests: train→save→load→export pipeline
+├── tools/
+│   ├── ablation_runner.py     # Automated ablation study runner
+│   ├── elo_tracker.py         # Elo rating with Wilson CI
+│   ├── onnx_export.py         # Export weights to ONNX for inference
+│   └── map_elites_viz.py      # Archive visualization (ASCII + matplotlib)
+├── docs/
+│   ├── REWARD_FIX.md          # Why simplified reward beats complex shaping
+│   ├── ENCODER_FIX.md         # How encoding drift was eliminated
+│   └── ABLATION.md            # Selfplay curriculum ablation results
+├── scripts/
+│   └── download_model.sh      # Download pretrained model from GitHub Release
+├── Makefile                   # build, test, train-smoke, demo, smoke
+├── Dockerfile                 # python:3.11-slim + clang, runs make test
+└── requirements.txt
 ```
 
 ---
 
-## How to Run
+## Limitations (Honest)
 
-**Requirements**: Android/Termux or Linux ARM64, Python 3.9+, clang++ (to recompile).
-
-```bash
-# Run the 12-snake arena (requires terminal with colors)
-python battle_final.py
-
-# Run evolution benchmark (~5-10 min)
-python tournament_evolution.py --games 200
-
-# Start continual league from gen9
-python league_runner.py --start_gen 9 --max_gen 12
-
-# Train a new model from scratch
-./vd5_dqn train --episodes=5000 --out=model_new.bin
-
-# Duel two models
-./vd5_dqn duel models/gen9/agent_a.bin model_new.bin --episodes=200
-
-# Recompile (requires clang++ with C++17)
-clang++ -O2 -std=c++17 -shared -fPIC vd5_capi_clean.cpp -o libvd5.so
-clang++ -O2 -std=c++17 vd5_dqn.cpp -o vd5_dqn
-```
-
----
-
-## Design Decisions & Lessons
-
-**Why C++, not PyTorch?**
-Running PyTorch on Termux/ARM64 is painful and overkill for a 27-input MLP. Writing it from scratch forced me to understand every gradient computation. The result is a 194KB binary that cold-starts in milliseconds.
-
-**Why DQN, not PPO?**
-DQN was chosen for conceptual simplicity. In multi-agent settings, DQN suffers from non-stationarity (all opponents change simultaneously). PPO with a centralized critic is the natural next step.
-
-**Why EWC?**
-When fine-tuning on new rollouts, the network tends to overwrite skills learned earlier. EWC penalizes changes to high-Fisher-information weights, extending effective training lifetime without full retraining.
-
-**What the numbers tell us**
-The DQN agents (~28% vs defensive bot) are still below the flood-fill heuristic. This gap motivates the next phase: PPO with shared experience across all 6 agents.
+- **Win rate = 0%**: Even though PPO beats greedy on avg_reward, it rarely eliminates
+  all opponents. The kill mechanism is not well-learned yet.
+- **ARM64 only** by default (`-march=armv8.4-a`). Override: `make build CXXFLAGS="-O2 -std=c++17"`
+- **MCTS unreliable**: World model accuracy is ~70% — MCTS helps at eval time but
+  the benefit disappears on longer games.
+- **No GPU**: All training runs on CPU. 10k episodes takes ~3 minutes on Snapdragon 7+ Gen 2.
 
 ---
 
 ## Roadmap
 
-- [ ] PPO implementation (more stable in multi-agent)
-- [ ] Centralized training with decentralized execution (CTDE)
-- [ ] Self-play tournament on official Battlesnake server
-- [ ] Web demo (WASM port of inference engine)
+- [ ] Win rate improvement: reward shaping for kill completion
+- [ ] MAML fine-tuning for different board sizes
+- [ ] Opponent modeling: predict enemy moves from state history
+- [ ] Distributed training (IMPALA-style actors over SSH)
+- [ ] Tournament: snake_evo vs all DQN generations (gen0–gen9)
 
 ---
 
-## About
+## Run Battlesnake Server
 
-Built on a **Realme RMX3701** (Snapdragon 7+ Gen 2, 12GB RAM, Android 14) via Termux.
-No cloud, no GPU, no ML framework. Just C++, Python, and a lot of curiosity.
+```bash
+pip install flask
+python src/battlesnake_server.py
+# → http://localhost:8080
+```
 
-**Contact**: doanhvanpham48@gmail.com
+Compatible with [play.battlesnake.com](https://play.battlesnake.com).
+
+---
+
+*Built on a phone, no ML frameworks, beats greedy in 10k episodes.*

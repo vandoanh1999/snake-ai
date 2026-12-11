@@ -736,34 +736,27 @@ int policy_greedy_flood(SnakeEnv& env) {
     return best_a;
 }
 
-float reward_for_agent(SnakeEnv& env, int agent, int dist_before, int space_before,
+float reward_for_agent(SnakeEnv& env, int agent, int /*dist_before*/, int /*space_before*/,
                         const array<bool,N_AGENTS>& ate, const array<bool,N_AGENTS>& died,
                         const array<int,N_AGENTS>& killer, bool& done_out,
-                        const array<DeathReason,N_AGENTS>* dreasons=nullptr) {
+                        const array<DeathReason,N_AGENTS>* /*dreasons*/=nullptr) {
+    // Simplified reward: +1 food, -1 death, -0.01/step, +1 kill
+    // Removed: type-specific death penalties, space shaping, distance shaping,
+    //          starvation penalty, length-advantage bonus, win/timeout bonus.
+    // Rationale: complex shaping created reward-hacking incentives and
+    //   misaligned the value function with actual food-collection objective.
     int kills=0;
     for(int j=0;j<N_AGENTS;j++) if(died[j]&&killer[j]==agent) kills++;
     if (died[agent]) {
         done_out=true;
-        float dp=10.f;
-        if(dreasons){switch((*dreasons)[agent]){case DR_SELF:dp=20.f;break;case DR_WALL:dp=15.f;break;case DR_HEAD:dp=8.f;break;default:break;}}
-        return -dp+25.f*kills;
+        return -1.f + 1.f*kills;
     }
-    float r=ate[agent]?15.f:-0.11f; r+=25.f*kills;
-    if(!ate[agent]){
-        Pos hd=env.snakes[agent].front(); Pos fd=env.nearest_food(hd);
-        int da=abs(fd.r-hd.r)+abs(fd.c-hd.c);
-        r+=(da<dist_before)?0.15f:-0.05f;
-        int sa=env.flood_fill_for(agent,hd);
-        if(sa<space_before) r-=env.space_penalty*(space_before-sa)/(float)max(1,space_before);
-        else r+=env.space_bonus;
-        int my_len=(int)env.snakes[agent].size();
-        for(int j=0;j<N_AGENTS;j++) if(!env.snakes[j].empty()&&j!=agent&&(int)env.snakes[j].size()<my_len) r+=0.1f;
-        if(env.steps_since_food[agent]>60&&space_before>50) r-=0.5f;
-    }
+    float r = ate[agent] ? 1.f : -0.01f;
+    r += 1.f * kills;
     int na=0; for(int i=0;i<N_AGENTS;i++) if(!env.snakes[i].empty()) na++;
     done_out=false;
-    if(na<=1){r+=100.f;done_out=true;}
-    else if(env.steps_taken>=env.max_steps){r+=20.f;done_out=true;}
+    if(na<=1){done_out=true;}
+    else if(env.steps_taken>=env.max_steps){done_out=true;}
     return r;
 }
 

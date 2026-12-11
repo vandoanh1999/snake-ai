@@ -6,8 +6,8 @@ Run: python3 -m pytest tests/test_encoding.py -v --tb=short
 import sys
 import os
 
-# Add snake_ai to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+# Add src/ to path (battlesnake_server lives there after restructure)
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 from battlesnake_server import encode_state_48, STATE_DIM, flood_fill
 
