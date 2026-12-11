@@ -1,0 +1,12 @@
+*.bin
+*.so
+vd5_dqn
+__pycache__/
+*.pyc
+*.pyo
+league_tmp_challenger.bin
+kiem_tra_*
+logs/
+replay/
+models_eval/
+bin/
