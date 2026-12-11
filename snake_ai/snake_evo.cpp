@@ -1492,8 +1492,9 @@ void mode_evo_train(int argc, char** argv) {
     int eval_eps     = get_arg_i(argc,argv,"eval_eps",20);
     int log_every    = get_arg_i(argc,argv,"log_every",100);
     int seed         = get_arg_i(argc,argv,"seed",42);
-    int selfplay_start = get_arg_i(argc,argv,"selfplay_start",5000); // ep to start self-play
-    float selfplay_ratio = (float)get_arg_d(argc,argv,"selfplay_ratio",0.5); // fraction of opponents from population
+    int selfplay_start = get_arg_i(argc,argv,"selfplay_start",5000);
+    float selfplay_ratio = (float)get_arg_d(argc,argv,"selfplay_ratio",0.5);
+    float novelty_coef = (float)get_arg_d(argc,argv,"novelty_coef",0.05);
     string out_dir   = get_arg(argc,argv,"out_dir","models/evo");
 
     system(("mkdir -p " + out_dir).c_str());
@@ -1583,7 +1584,7 @@ void mode_evo_train(int argc, char** argv) {
         float novelty = pop.novelty_archive.novelty(bc_x, bc_y);
         pop.novelty_archive.add(bc_x, bc_y);
         // Fitness = food + survival + novelty bonus
-        float fit = traj.foods_eaten + 0.1f*surv_rate + 0.05f*novelty;
+        float fit = traj.foods_eaten + 0.1f*surv_rate + novelty_coef*novelty;
         pop.archive.try_insert(agent.net, fit, bc_x, bc_y);
         meta_ctrl.record_fitness(agent_idx, fit);
 
