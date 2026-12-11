@@ -802,7 +802,7 @@ pair<vector<float>,vector<float>> compute_gae(const Trajectory& traj,
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// §7 — A2C UPDATE
+// §7 — PPO UPDATE (Proximal Policy Optimization)
 // ════════════════════════════════════════════════════════════════════════════
 struct A2CStats {
     float policy_loss=0.f, value_loss=0.f, entropy=0.f, wm_loss=0.f;
@@ -812,7 +812,8 @@ struct A2CStats {
 A2CStats update_agent(PolicyValueNet& net, WorldModel& wm,
                       const Trajectory& traj,
                       float lr, float entropy_coef, float value_coef, float wm_coef,
-                      float gamma=0.97f, float lam=0.95f) {
+                      float gamma=0.97f, float lam=0.95f,
+                      int ppo_epochs=4, float clip_eps=0.2f) {
     auto [adv, ret] = compute_gae(traj, gamma, lam);
     int T=(int)traj.steps.size();
     if (T==0) return {};
@@ -821,40 +822,105 @@ A2CStats update_agent(PolicyValueNet& net, WorldModel& wm,
     float mean=0.f, var=0.f;
     for (auto v:adv) mean+=v; mean/=T;
     for (auto v:adv) var+=(v-mean)*(v-mean); var/=T;
-    float std=sqrtf(var+1e-8f);
-    for (auto& v:adv) v=(v-mean)/std;
+    float std_adv=sqrtf(var+1e-8f);
+    for (auto& v:adv) v=(v-mean)/std_adv;
 
-    // Zero gradients
-    net.zero_grad();
+    // Store old log probs and old values from trajectory (collected with old policy)
+    vector<float> old_log_probs(T), old_vals(T);
+    for (int t=0;t<T;t++) {
+        old_log_probs[t] = traj.steps[t].log_prob;
+        old_vals[t]      = traj.steps[t].value;
+    }
+
+    // Build shuffled index array for mini-batch PPO
+    static const int MINI_BATCH = 8;
+    vector<int> idx(T);
+    for (int i=0;i<T;i++) idx[i]=i;
 
     A2CStats stats; stats.n=T;
 
-    // Accumulate gradients + train world model
-    for (int t=0;t<T;t++) {
-        const Step& s=traj.steps[t];
-        net.backward_step(s.state, s.action, adv[t], ret[t], entropy_coef, value_coef);
+    // PPO epochs
+    for (int epoch=0; epoch<ppo_epochs; epoch++) {
+        // Shuffle indices each epoch
+        for (int i=T-1;i>0;i--) {
+            uniform_int_distribution<int> d(0,i);
+            // use a simple LCG-like swap deterministically per epoch+i
+            int j = (i * 1664525 + 1013904223 + epoch * 22695477) % (i+1);
+            swap(idx[i], idx[j]);
+        }
 
-        // World model update (if not last step or done)
-        if (t<T-1 && wm_coef>0.f) {
-            const Step& sn=traj.steps[t+1];
-            bool lost_space=(sn.state[9+0]<s.state[9+0]-0.1f||  // flood_U decreased
+        net.zero_grad();
+
+        // Process mini-batches
+        for (int mb_start=0; mb_start<T; mb_start+=MINI_BATCH) {
+            int mb_end = min(mb_start+MINI_BATCH, T);
+            for (int mi=mb_start; mi<mb_end; mi++) {
+                int t = idx[mi];
+                const Step& s = traj.steps[t];
+
+                // Forward pass to get current policy probs and value
+                auto [probs, val_v] = net.forward(s.state);
+                float cur_val = val_v;
+
+                // Compute ratio = new_prob / old_prob
+                float new_log_prob = logf(probs[s.action]+1e-8f);
+                float ratio = expf(new_log_prob - old_log_probs[t]);
+
+                // Clipped PPO objective: min(ratio*adv, clip(ratio, 1-eps, 1+eps)*adv)
+                float ratio_clipped = max(1.f-clip_eps, min(1.f+clip_eps, ratio));
+                float ppo_obj = min(ratio*adv[t], ratio_clipped*adv[t]);
+                // gradient of -ppo_obj w.r.t. logits via policy gradient
+                // If ratio < clip, gradient flows; if clipped on wrong side, gradient = 0
+                float grad_scale;
+                if (ratio*adv[t] <= ratio_clipped*adv[t]) {
+                    // unclipped path: gradient via ratio
+                    grad_scale = adv[t];
+                } else {
+                    // clipped path: no gradient
+                    grad_scale = 0.f;
+                }
+
+                // Value clip: clip cur_val to [old_val - 0.5, old_val + 0.5]
+                float val_clipped = max(old_vals[t]-0.5f, min(old_vals[t]+0.5f, cur_val));
+                float val_loss_unclipped = (cur_val - ret[t])*(cur_val - ret[t]);
+                float val_loss_clipped   = (val_clipped - ret[t])*(val_clipped - ret[t]);
+                // Use max of both for conservative value update
+                float eff_val_ret = (val_loss_clipped >= val_loss_unclipped) ? ret[t] :
+                                     (cur_val < old_vals[t]-0.5f ? old_vals[t]-0.5f :
+                                      cur_val > old_vals[t]+0.5f ? old_vals[t]+0.5f :
+                                      ret[t]);
+
+                // Entropy
+                float H=0.f; for(auto& p:probs) H-=p*logf(p+1e-8f);
+
+                // Accumulate gradients via backward_step (uses grad_scale as advantage)
+                net.backward_step(s.state, s.action, grad_scale, eff_val_ret, entropy_coef, value_coef);
+
+                // Track stats (last epoch only to avoid duplicate counting)
+                if (epoch == ppo_epochs-1) {
+                    stats.entropy += H;
+                    stats.policy_loss += -ppo_obj;
+                    stats.value_loss  += val_loss_unclipped;
+                }
+            }
+        }
+
+        // Apply Adam after each epoch
+        net.apply_adam(T, lr);
+    }
+
+    // World model update: single pass (no epochs), after PPO
+    for (int t=0;t<T-1;t++) {
+        const Step& s  = traj.steps[t];
+        const Step& sn = traj.steps[t+1];
+        if (wm_coef>0.f) {
+            bool lost_space=(sn.state[9+0]<s.state[9+0]-0.1f||
                              sn.state[9+1]<s.state[9+1]-0.1f);
             float wl=wm.update(s.state, s.action, sn.state,
                                s.done, s.reward>5.f, lost_space, lr*wm_coef);
             stats.wm_loss+=wl;
         }
-
-        // Track stats
-        auto [probs,val]=net.forward(s.state);
-        float H=0.f; for(auto& p:probs) H-=p*logf(p+1e-8f);
-        stats.entropy+=H;
-        float pl=-(logf(probs[s.action]+1e-8f)*adv[t]);
-        float vl=(val-ret[t])*(val-ret[t]);
-        stats.policy_loss+=pl; stats.value_loss+=vl;
     }
-
-    // Apply Adam
-    net.apply_adam(T, lr);
 
     stats.policy_loss/=T; stats.value_loss/=T;
     stats.entropy/=T; stats.wm_loss/=max(1,T-1);
@@ -1206,6 +1272,10 @@ struct Agent {
     float value_coef = 0.5f;
     float wm_coef = 0.1f;
 
+    // PPO hyperparams
+    int   ppo_epochs = 4;
+    float clip_eps   = 0.2f;
+
     // Stats (rolling average over last 100 episodes)
     float elo = 1500.f;
     float avg_reward = 0.f;
@@ -1214,6 +1284,12 @@ struct Agent {
     int total_episodes = 0;
     int generation = 0;
     int parent_id = -1;
+
+    // MAP-Elites: full-episode behavioral descriptor tracking
+    int   ep_steps_acc = 0;   // accumulated steps in current episode
+    int   ep_food_acc  = 0;   // accumulated foods in current episode
+    float real_avg_survival = 0.f;  // EMA of full-episode survival
+    float real_avg_food_eff = 0.f;  // EMA of full-episode food efficiency
 
     // Fitness for PBT ranking
     float fitness() const { return avg_food + 0.1f*avg_survival; }
@@ -1473,11 +1549,12 @@ void mode_evo_train(int argc, char** argv) {
         Trajectory traj = collect_trajectory(agent.net, env, traj_len, pop.rng, 0.f, opp_ptr,
                                               &agent.wm, meta_ctrl.mcts_sims);
 
-        // A2C update
+        // PPO update
         A2CStats stats = update_agent(agent.net, agent.wm, traj,
                                        agent.lr, agent.entropy_coef,
                                        agent.value_coef, agent.wm_coef,
-                                       agent.gamma);
+                                       agent.gamma, 0.95f,
+                                       agent.ppo_epochs, agent.clip_eps);
 
         // Update agent stats
         float ep_r=0.f; for(auto& s:traj.steps) ep_r+=s.reward;
@@ -1485,10 +1562,24 @@ void mode_evo_train(int argc, char** argv) {
         float surv_rate = (float)traj.alive_steps / max_steps;
         agent.update_stats(ep_r, food_eff, surv_rate);
 
+        // MAP-Elites full-episode behavioral descriptor tracking
+        agent.ep_steps_acc += traj.alive_steps;
+        agent.ep_food_acc  += traj.foods_eaten;
+        bool ep_ended = !traj.steps.empty() && traj.steps.back().done;
+        if (ep_ended) {
+            float real_surv = (float)agent.ep_steps_acc / max(1, max_steps);
+            float real_food = (float)agent.ep_food_acc  / max(1, agent.ep_steps_acc);
+            float ema_alpha = 0.1f;
+            agent.real_avg_survival = (1.f-ema_alpha)*agent.real_avg_survival + ema_alpha*real_surv;
+            agent.real_avg_food_eff = (1.f-ema_alpha)*agent.real_avg_food_eff + ema_alpha*real_food;
+            agent.ep_steps_acc = 0;
+            agent.ep_food_acc  = 0;
+        }
+
         // Novelty score + MAP-Elites insert
-        // Use EMA stats (not single-traj) for behavioral descriptors — better diversity
-        float bc_x = agent.avg_food;      // EMA food_eff across episodes
-        float bc_y = agent.avg_survival;  // EMA survival rate across episodes
+        // Use real full-episode BDs for archive diversity
+        float bc_x = agent.real_avg_food_eff;    // full-episode food efficiency EMA
+        float bc_y = agent.real_avg_survival;    // full-episode survival rate EMA
         float novelty = pop.novelty_archive.novelty(bc_x, bc_y);
         pop.novelty_archive.add(bc_x, bc_y);
         // Fitness = food + survival + novelty bonus
