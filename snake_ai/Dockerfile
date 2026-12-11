@@ -10,6 +10,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN make build CXX=clang++
+# Download pretrained model from GitHub Release
+RUN mkdir -p models && \
+    curl -fsSL \
+    https://github.com/vandoanh1999/snake-ai/releases/latest/download/best.evo \
+    -o models/best.evo && \
+    echo "Model: $(wc -c < models/best.evo) bytes"
 
-CMD ["make", "test"]
+ENV PORT=8000
+EXPOSE 8000
+
+# Default: run Battlesnake server (override CMD for CI: make test)
+CMD ["python", "src/battlesnake_server.py"]

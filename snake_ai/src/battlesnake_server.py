@@ -548,37 +548,57 @@ def end():
     return jsonify({})
 
 
+# ── Auto-download model from GitHub Release if missing ───────────────────────
+
+MODEL_RELEASE_URL = (
+    "https://github.com/vandoanh1999/snake-ai"
+    "/releases/latest/download/best.evo"
+)
+
+def _auto_download(path: str) -> bool:
+    """Download model from GitHub Release. Returns True on success."""
+    import urllib.request
+    print(f"  Downloading model from GitHub Release → {path} ...")
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        urllib.request.urlretrieve(MODEL_RELEASE_URL, path)
+        kb = os.path.getsize(path) // 1024
+        print(f"  Downloaded {kb} KB OK")
+        return True
+    except Exception as e:
+        print(f"  Download failed: {e}")
+        return False
+
+
+def init_model(model_path: str) -> None:
+    global MODEL
+    if not os.path.exists(model_path):
+        if not _auto_download(model_path):
+            print("  Running heuristic fallback (no model)")
+            return
+    try:
+        MODEL = load_model(model_path)
+        print(f"  Model loaded OK — {MODEL.__class__.__name__} state_dim={STATE_DIM}")
+    except Exception as e:
+        print(f"  Model load FAILED ({e}) — heuristic fallback")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Battlesnake HTTP Server — VD5/EvoRL")
-    parser.add_argument("--model", default="models/best.evo",
-                        help="Model file: .evo (SNKEVO1) hoặc .bin (VD5DQN01)")
-    parser.add_argument("--port",  type=int, default=8000)
+    parser = argparse.ArgumentParser(description="Battlesnake HTTP Server")
+    parser.add_argument("--model", default=os.environ.get("MODEL_PATH", "models/best.evo"))
+    parser.add_argument("--port",  type=int,
+                        default=int(os.environ.get("PORT", 8000)))
     parser.add_argument("--host",  default="0.0.0.0")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
 
-    print(f"[Snake Evo Battlesnake Server]")
-    print(f"  model : {args.model}")
-    print(f"  state_dim: {STATE_DIM}")
+    print("[Snake Evo — Battlesnake Server]")
+    print(f"  port={args.port}  model={args.model}  state_dim={STATE_DIM}")
+    init_model(args.model)
+    print(f"  Listening: http://{args.host}:{args.port}/")
 
-    if os.path.exists(args.model):
-        try:
-            MODEL = load_model(args.model)
-            print(f"  status: model loaded OK")
-        except Exception as e:
-            print(f"  status: model load FAILED ({e}) — dùng heuristic fallback")
-    else:
-        print(f"  status: model NOT found — dùng heuristic fallback")
-
-    print(f"  url   : http://{args.host}:{args.port}/")
-    print()
-    print("── Expose ra internet (Battlesnake cần public URL) ───────────────────")
-    print("  ngrok http " + str(args.port))
-    print("  Đăng ký tại: https://play.battlesnake.com")
-    print("─────────────────────────────────────────────────────────────────────")
-    print()
-
-    app.run(host=args.host, port=args.port, debug=args.debug)
+    app.run(host=args.host, port=args.port,
+            debug=args.debug, threaded=True)
