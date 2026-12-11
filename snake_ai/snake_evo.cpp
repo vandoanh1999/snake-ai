@@ -1985,7 +1985,55 @@ void mode_evo_benchmark(int argc, char** argv) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// §18 — MAIN
+// ════════════════════════════════════════════════════════════════════════════
+// §18 — MODE: evo_export (dump weights to JSON for Python/ONNX pipeline)
+// ════════════════════════════════════════════════════════════════════════════
+void mode_evo_export(int argc, char** argv) {
+    if (argc < 3) { cerr << "Usage: snake_evo evo_export model.evo [--out=model.json]\n"; return; }
+    string in_path  = argv[2];
+    string out_path = get_arg(argc,argv,"out", in_path.substr(0,in_path.rfind('.'))+".json");
+
+    mt19937 rng(0);
+    Agent agent; agent.net=PolicyValueNet(STATE_DIM,128,rng); agent.wm=WorldModel(STATE_DIM,128,rng);
+    if(!load_agent(agent,in_path)){cerr<<"Failed: "<<in_path<<"\n";return;}
+
+    // Dump as JSON: {"layers":[{"W":[...],"b":[...]},...], "meta":{...}}
+    auto dump_layer = [](const DenseLayer& l) {
+        string s = "{\"W\":[";
+        for(int i=0;i<(int)l.W.size();i++){ if(i) s+=","; s+=to_string(l.W[i]); }
+        s+="],\"b\":[";
+        for(int i=0;i<(int)l.b.size();i++){ if(i) s+=","; s+=to_string(l.b[i]); }
+        s+="],\"in\":"+to_string(l.in_dim)+",\"out\":"+to_string(l.out_dim)+"}";
+        return s;
+    };
+
+    ofstream f(out_path);
+    if(!f){ cerr << "Cannot write " << out_path << "\n"; return; }
+    f << "{\n";
+    f << "  \"format\":\"snake_evo_v2\",\n";
+    f << "  \"state_dim\":" << STATE_DIM << ",\n";
+    f << "  \"n_actions\":" << N_ACTIONS << ",\n";
+    f << "  \"hidden\":128,\n";
+    f << "  \"elo\":" << agent.elo << ",\n";
+    f << "  \"avg_food\":" << agent.avg_food << ",\n";
+    f << "  \"avg_survival\":" << agent.avg_survival << ",\n";
+    f << "  \"generation\":" << agent.generation << ",\n";
+    f << "  \"encoder\":[\n";
+    f << "    " << dump_layer(agent.net.enc1) << ",\n";
+    f << "    " << dump_layer(agent.net.enc2) << "\n";
+    f << "  ],\n";
+    f << "  \"policy_head\":" << dump_layer(agent.net.policy_head) << ",\n";
+    f << "  \"value_head\":"  << dump_layer(agent.net.value_head)  << "\n";
+    f << "}\n";
+    f.close();
+
+    // Print size
+    ifstream fin(out_path, ios::binary|ios::ate);
+    cerr << "Exported to " << out_path << " (" << fin.tellg()/1024 << " KB)\n";
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// §19 — MAIN
 // ════════════════════════════════════════════════════════════════════════════
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -1999,6 +2047,7 @@ int main(int argc, char** argv) {
         cerr << "  evo_mcts      model.evo [--sims=50] [--depth=3]\n";
         cerr << "  evo_benchmark model.evo [--episodes=100]\n";
         cerr << "  evo_archive   --archive=models/evo/archive.map\n";
+        cerr << "  evo_export    model.evo [--out=model.json]\n";
         return 1;
     }
     string mode = argv[1];
@@ -2009,6 +2058,7 @@ int main(int argc, char** argv) {
     else if (mode=="evo_mcts")      mode_evo_mcts(argc,argv);
     else if (mode=="evo_benchmark") mode_evo_benchmark(argc,argv);
     else if (mode=="evo_archive")   mode_evo_archive(argc,argv);
+    else if (mode=="evo_export")    mode_evo_export(argc,argv);
     else { cerr << "Unknown mode: " << mode << "\n"; return 1; }
     return 0;
 }
