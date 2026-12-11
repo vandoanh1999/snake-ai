@@ -19,7 +19,7 @@ import math
 import os
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 ELO_DB_PATH = "logs/elo_db.json"
@@ -81,7 +81,7 @@ def ensure_model(db: dict, path: str, name: str = None) -> str:
             "wins": 0,
             "losses": 0,
             "draws": 0,
-            "added": datetime.utcnow().isoformat(),
+            "added": datetime.now(timezone.utc).isoformat(),
         }
     elif name:
         db["models"][key]["name"] = name
@@ -203,7 +203,7 @@ def cmd_duel(args):
 
     # Log duel
     db["duels"].append({
-        "ts": datetime.utcnow().isoformat(),
+        "ts": datetime.now(timezone.utc).isoformat(),
         "a": ka, "b": kb,
         "a_wins": a_wins, "b_wins": b_wins, "draws": draws, "episodes": total,
         "a_elo_after": ma["elo"], "b_elo_after": mb["elo"],
@@ -298,7 +298,7 @@ def cmd_tournament(args):
             mb["wins"]   += b_wins;  mb["losses"] += a_wins;  mb["draws"] += draws
 
             db["duels"].append({
-                "ts": datetime.utcnow().isoformat(),
+                "ts": datetime.now(timezone.utc).isoformat(),
                 "a": ka, "b": kb,
                 "a_wins": a_wins, "b_wins": b_wins, "draws": draws, "episodes": total,
                 "a_elo_after": ma["elo"], "b_elo_after": mb["elo"],
