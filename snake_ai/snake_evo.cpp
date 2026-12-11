@@ -1336,6 +1336,7 @@ struct MetaController {
     array<AgentMeta, POP_SIZE> meta;
     int mcts_sims = 0;
     float selfplay_ratio = 0.0f;
+    int selfplay_start_ep = 5000;
 
     void record_fitness(int agent_id, float fit) {
         meta[agent_id % POP_SIZE].record(fit);
@@ -1362,7 +1363,7 @@ struct MetaController {
     }
 
     void update_curriculum(int archive_cells, int global_ep) {
-        if (global_ep < 5000) { selfplay_ratio = 0.f; return; }
+        if (global_ep < selfplay_start_ep) { selfplay_ratio = 0.f; return; }
         if (archive_cells >= 80) { selfplay_ratio = 0.7f; mcts_sims = 20; }
         else if (archive_cells >= 50) { selfplay_ratio = 0.5f; mcts_sims = 10; }
         else if (archive_cells >= 20) { selfplay_ratio = 0.3f; mcts_sims = 0; }
@@ -1486,7 +1487,7 @@ void mode_evo_train(int argc, char** argv) {
     int board        = get_arg_i(argc,argv,"board",20);
     int max_steps    = get_arg_i(argc,argv,"max_steps",400);
     int hidden       = get_arg_i(argc,argv,"hidden",128);
-    int traj_len     = get_arg_i(argc,argv,"traj_len",32);
+    int traj_len     = get_arg_i(argc,argv,"traj_len",128);
     int pbt_every    = get_arg_i(argc,argv,"pbt_every",500);
     int eval_every   = get_arg_i(argc,argv,"eval_every",1000);
     int eval_eps     = get_arg_i(argc,argv,"eval_eps",20);
@@ -1509,6 +1510,7 @@ void mode_evo_train(int argc, char** argv) {
     Population pop((uint32_t)seed, hidden);
     int actual_pop = min(pop_size, POP_SIZE);
     MetaController meta_ctrl;
+    meta_ctrl.selfplay_start_ep = selfplay_start;
 
     vector<SnakeEnv> envs;
     for (int i=0;i<actual_pop;i++) envs.emplace_back(board,max_steps,(uint32_t)(seed+i+1));
