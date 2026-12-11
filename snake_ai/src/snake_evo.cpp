@@ -2028,6 +2028,9 @@ void mode_evo_export(int argc, char** argv) {
     cerr << "Exported to " << out_path << " (" << fin.tellg()/1024 << " KB)\n";
 }
 
+// forward declaration — defined after main
+void mode_evo_replay(int argc, char** argv);
+
 // ════════════════════════════════════════════════════════════════════════════
 // §19 — MAIN
 // ════════════════════════════════════════════════════════════════════════════
@@ -2044,6 +2047,7 @@ int main(int argc, char** argv) {
         cerr << "  evo_benchmark model.evo [--episodes=100]\n";
         cerr << "  evo_archive   --archive=models/evo/archive.map\n";
         cerr << "  evo_export    model.evo [--out=model.json]\n";
+        cerr << "  evo_replay    [model.evo] [--rl_count=6] [--board=20] [--seed=42] [--max_steps=400]\n";
         return 1;
     }
     string mode = argv[1];
@@ -2055,6 +2059,89 @@ int main(int argc, char** argv) {
     else if (mode=="evo_benchmark") mode_evo_benchmark(argc,argv);
     else if (mode=="evo_archive")   mode_evo_archive(argc,argv);
     else if (mode=="evo_export")    mode_evo_export(argc,argv);
+    else if (mode=="evo_replay")    mode_evo_replay(argc,argv);
     else { cerr << "Unknown mode: " << mode << "\n"; return 1; }
     return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// §19 — MODE: evo_replay — emit JSON game frames for GIF renderer
+// ════════════════════════════════════════════════════════════════════════════
+void mode_evo_replay(int argc, char** argv) {
+    string model_path = (argc >= 3 && argv[2][0] != '-') ? argv[2] : "";
+    int rl_count  = get_arg_i(argc,argv,"rl_count", 6);
+    int board     = get_arg_i(argc,argv,"board",    20);
+    int max_steps = get_arg_i(argc,argv,"max_steps",400);
+    int seed      = get_arg_i(argc,argv,"seed",     42);
+
+    mt19937 rng((uint32_t)seed);
+    PolicyValueNet rl_net(STATE_DIM, 128, rng);
+
+    if (!model_path.empty()) {
+        Agent tmp; tmp.net=PolicyValueNet(STATE_DIM,128,rng); tmp.wm=WorldModel(STATE_DIM,128,rng);
+        if (!load_agent(tmp, model_path)) {
+            cerr << "Failed to load: " << model_path << "\n"; return;
+        }
+        rl_net = tmp.net;
+    }
+
+    SnakeEnv env(board, max_steps, (uint32_t)seed);
+    int rl_count_clamped = min(rl_count, N_AGENTS);
+
+    cout << "{\"type\":\"meta\","
+         << "\"board_h\":" << board << ","
+         << "\"board_w\":" << board << ","
+         << "\"n_agents\":" << N_AGENTS << ","
+         << "\"rl_count\":" << rl_count_clamped << "}\n";
+    cout.flush();
+
+    int step = 0;
+    while (env.alive && step < max_steps) {
+        cout << "{\"type\":\"state\",\"step\":" << step << ",";
+        cout << "\"snakes\":[";
+        for (int i = 0; i < N_AGENTS; i++) {
+            if (i) cout << ",";
+            cout << "[";
+            bool first = true;
+            for (auto& p : env.snakes[i]) {
+                if (!first) cout << ",";
+                cout << "[" << p.r << "," << p.c << "]";
+                first = false;
+            }
+            cout << "]";
+        }
+        cout << "],\"food\":[";
+        bool ff = true;
+        for (auto& p : env.foods) {
+            if (!ff) cout << ",";
+            cout << "[" << p.r << "," << p.c << "]";
+            ff = false;
+        }
+        cout << "]}\n";
+        cout.flush();
+
+        array<int,N_AGENTS> actions{};
+        for (int i = 0; i < N_AGENTS; i++) {
+            if (env.snakes[i].empty()) { actions[i] = -1; continue; }
+            if (i < rl_count_clamped) {
+                auto s = env.encode_state_for(i);
+                auto safe = env.safe_actions_for(i);
+                actions[i] = rl_net.masked_greedy(s, safe);
+            } else {
+                actions[i] = env.heuristic_move(i);
+            }
+        }
+
+        array<bool,N_AGENTS> ate{}, died{};
+        array<int,N_AGENTS> killer{};
+        env.step_all(actions, ate, died, killer);
+
+        int alive_count = 0;
+        for (int i = 0; i < N_AGENTS; i++) if (!env.snakes[i].empty()) alive_count++;
+        if (alive_count <= 1 || env.steps_taken >= max_steps) env.alive = false;
+        step++;
+    }
+
+    cout << "{\"type\":\"done\",\"steps\":" << step << "}\n";
+    cout.flush();
 }

@@ -1,5 +1,7 @@
 # Snake AI — Population-Based RL from Scratch on Android ARM64
 
+![6 RL agents vs 6 bots](docs/demo.gif)
+
 **Author**: Doanh Van Pham (vandoanh1999) · Vietnam · 2025–2026  
 **Stack**: C++17 · Python 3.11 · No ML frameworks — everything implemented from scratch
 
