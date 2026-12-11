@@ -57,7 +57,7 @@ static int get_arg_i(int argc, char** argv, const string& key, int def) {
 // ════════════════════════════════════════════════════════════════════════════
 struct Pos { int r, c; bool operator==(const Pos& o) const { return r==o.r && c==o.c; } };
 enum DeathReason : int8_t { DR_ALIVE=0, DR_WALL, DR_SELF, DR_BODY, DR_HEAD, DR_STARVE };
-static const int STATE_DIM = 27;
+static const int STATE_DIM = 48;  // 27 cũ + 21 dims mới (enemies, lookahead, meta)
 static const int N_ACTIONS = 4;
 static const int N_AGENTS  = 12;
 static const int MAX_FOODS = 6;
@@ -301,6 +301,85 @@ struct SnakeEnv {
         int n_alive_e=0; for(int j=0;j<N_AGENTS;j++) if(j!=agent&&!snakes[j].empty()) n_alive_e++;
         s[25]=(float)n_alive_e/(float)(N_AGENTS-1);
         s[26]=fminf((float)steps_since_food[agent]/100.f,1.f);
+
+        // ── NEW dims 27-47 ────────────────────────────────────────────────
+        // Collect all enemies sorted by distance
+        struct EI { int dist,dr,dc,len; };
+        vector<EI> enemies;
+        for(int j=0;j<N_AGENTS;j++){
+            if(j==agent||snakes[j].empty()) continue;
+            Pos ej=snakes[j].front();
+            int d=abs(ej.r-hd.r)+abs(ej.c-hd.c);
+            enemies.push_back({d,ej.r-hd.r,ej.c-hd.c,(int)snakes[j].size()});
+        }
+        sort(enemies.begin(),enemies.end(),[](auto& a,auto& b){return a.dist<b.dist;});
+
+        // dims 27-30: 2nd nearest enemy
+        // dims 31-34: 3rd nearest enemy
+        for(int k=1;k<=2;k++){
+            int base=27+(k-1)*4;
+            if(k<(int)enemies.size()){
+                auto& e=enemies[k];
+                s[base]=(float)e.dist/(float)(board*2);
+                s[base+1]=(float)e.dr/board;
+                s[base+2]=(float)e.dc/board;
+                s[base+3]=fminf((float)my_len/fmaxf(1.f,(float)e.len),2.f)*0.5f;
+            } else {
+                s[base]=1.f; s[base+1]=0.f; s[base+2]=0.f; s[base+3]=0.5f;
+            }
+        }
+
+        // dims 35-38: food competition UDLR
+        // 1.0 if any enemy is closer to nearest food than us after moving that way
+        {
+            Pos best_food=nearest_food(hd);
+            for(int a=0;a<4;a++){
+                s[35+a]=0.f;
+                Pos nx{hd.r+DELTA[a].r,hd.c+DELTA[a].c};
+                if(!in_bounds(nx)||blocked_for(agent,nx)) continue;
+                int my_new_d=abs(best_food.r-nx.r)+abs(best_food.c-nx.c);
+                for(int j=0;j<N_AGENTS;j++){
+                    if(j==agent||snakes[j].empty()) continue;
+                    Pos ej=snakes[j].front();
+                    if(abs(best_food.r-ej.r)+abs(best_food.c-ej.c)<my_new_d){s[35+a]=1.f;break;}
+                }
+            }
+        }
+
+        // dims 39-42: deep space lookahead (flood from 2 steps in UDLR dir)
+        for(int a=0;a<4;a++){
+            Pos nx{hd.r+DELTA[a].r,hd.c+DELTA[a].c};
+            if(!in_bounds(nx)||blocked_for(agent,nx)){s[39+a]=0.f;continue;}
+            Pos nx2{nx.r+DELTA[a].r,nx.c+DELTA[a].c};
+            int sp=(in_bounds(nx2)&&!blocked_for(agent,nx2))?flood_fill_for(agent,nx2,80):0;
+            s[39+a]=(float)sp/80.f;
+        }
+
+        // dim 43: total board occupation ratio
+        {
+            int tb=0; for(int i=0;i<N_AGENTS;i++) tb+=(int)snakes[i].size();
+            s[43]=(float)tb/(float)(board*board);
+        }
+
+        // dim 44: our len / avg enemy len
+        {
+            float sum=0.f; int ne=0;
+            for(int j=0;j<N_AGENTS;j++){if(j==agent||snakes[j].empty())continue;sum+=(float)snakes[j].size();ne++;}
+            float avg=(ne>0)?sum/ne:1.f;
+            s[44]=fminf((float)my_len/fmaxf(1.f,avg),2.f)*0.5f;
+        }
+
+        // dim 45: food density
+        s[45]=(float)foods.size()/(float)MAX_FOODS;
+
+        // dim 46: game progress
+        s[46]=(float)steps_taken/(float)max(1,max_steps);
+
+        // dim 47: distance from head to our own tail
+        if((int)snakes[agent].size()>1){
+            Pos tail=snakes[agent].back();
+            s[47]=(float)(abs(hd.r-tail.r)+abs(hd.c-tail.c))/(float)(board*2);
+        }
         return s;
     }
     array<float,STATE_DIM> encode_state() const { return encode_state_for(ego); }
@@ -782,9 +861,21 @@ A2CStats update_agent(PolicyValueNet& net, WorldModel& wm,
     return stats;
 }
 
+// Forward declaration (defined in §7b)
+struct MCTSNode;
+int mcts_action(PolicyValueNet& net, WorldModel& wm,
+                const array<float,STATE_DIM>& root_state,
+                const vector<int>& safe,
+                int n_sims=50, int depth=3, float c_puct=1.5f, float gamma=0.97f);
+
 // Collect trajectory for one agent (T steps or until episode done)
+// opponents: list of opponent networks (nullptr=use heuristic for all opponents)
+// use_mcts: use MCTS search instead of policy directly (slower but stronger)
 Trajectory collect_trajectory(PolicyValueNet& net, SnakeEnv& env,
-                               int T, mt19937& rng, float epsilon=0.f) {
+                               int T, mt19937& rng, float epsilon=0.f,
+                               const vector<PolicyValueNet*>* opponents=nullptr,
+                               WorldModel* wm_for_mcts=nullptr,
+                               int mcts_sims=0) {
     Trajectory traj;
     bool ep_done=false;
     int foods=0; int steps_alive=0;
@@ -794,12 +885,15 @@ Trajectory collect_trajectory(PolicyValueNet& net, SnakeEnv& env,
 
         auto s=env.encode_state_for(env.ego);
         auto [probs,val]=net.forward(s);
-
-        // Sample action
-        int action;
         auto safe=env.safe_actions_for(env.ego);
+
+        // Choose ego action
+        int action;
         if (safe.empty()) {
             action=0;
+        } else if (mcts_sims>0 && wm_for_mcts) {
+            // MCTS search
+            action = mcts_action(net, *wm_for_mcts, s, safe, mcts_sims);
         } else if (epsilon>0.f) {
             uniform_real_distribution<float> u(0.f,1.f);
             if (u(rng)<epsilon) {
@@ -809,28 +903,36 @@ Trajectory collect_trajectory(PolicyValueNet& net, SnakeEnv& env,
                 action=net.masked_greedy(s,safe);
             }
         } else {
-            // Sample from policy distribution (exploration via entropy)
+            // Sample from policy (entropy = natural exploration)
             discrete_distribution<int> dd(probs.begin(),probs.end());
             action=dd(rng);
-            // Mask: if unsafe, pick best safe
             if (find(safe.begin(),safe.end(),action)==safe.end()&&!safe.empty())
                 action=net.masked_greedy(s,safe);
         }
 
         float log_prob=logf(probs[action]+1e-8f);
 
-        // Collect pre-step info
+        // Pre-step state for reward computation
         Pos hd=env.snakes[env.ego].front();
         Pos fd=env.nearest_food(hd);
         int dist_before=abs(fd.r-hd.r)+abs(fd.c-hd.c);
         int space_before=env.flood_fill_for(env.ego,hd);
 
-        // Step all agents
+        // Build actions for all agents
         array<int,N_AGENTS> actions{};
         for(int i=0;i<N_AGENTS;i++){
             if(env.snakes[i].empty()){actions[i]=-1;continue;}
-            actions[i]=(i==env.ego)?action:env.heuristic_move(i);
+            if(i==env.ego){ actions[i]=action; continue; }
+            // Self-play: use opponent network if provided
+            if(opponents && (i-1)<(int)opponents->size() && (*opponents)[i-1]){
+                auto ops=env.encode_state_for(i);
+                auto osafe=env.safe_actions_for(i);
+                actions[i]=(*opponents)[i-1]->masked_greedy(ops,osafe);
+            } else {
+                actions[i]=env.heuristic_move(i);
+            }
         }
+
         array<bool,N_AGENTS> ate{},died{};
         array<int,N_AGENTS> killer{};
         array<DeathReason,N_AGENTS> dreasons{};
@@ -847,7 +949,6 @@ Trajectory collect_trajectory(PolicyValueNet& net, SnakeEnv& env,
         if(done_i) { ep_done=true; break; }
     }
 
-    // Bootstrap last value
     if (!ep_done && env.alive) {
         auto s=env.encode_state_for(env.ego);
         auto [p,v]=net.forward(s);
@@ -859,6 +960,131 @@ Trajectory collect_trajectory(PolicyValueNet& net, SnakeEnv& env,
     traj.alive_steps=steps_alive;
     return traj;
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// §7b — MCTS WITH WORLD MODEL
+// ════════════════════════════════════════════════════════════════════════════
+struct MCTSNode {
+    array<float,N_ACTIONS> prior{};    // from policy network
+    array<float,N_ACTIONS> q_sum{};   // accumulated Q-values
+    array<int,N_ACTIONS>   visits{};  // visit count per action
+    int total_visits = 1;
+
+    int select(float c_puct=1.5f) const {
+        int best=0; float best_u=-1e9f;
+        for(int a=0;a<N_ACTIONS;a++){
+            int n=visits[a];
+            float q=(n>0)?q_sum[a]/n:0.f;
+            float u=c_puct*prior[a]*sqrtf((float)total_visits)/max(1,n+1);
+            if(q+u>best_u){best_u=q+u;best=a;}
+        }
+        return best;
+    }
+};
+
+// AlphaZero-style MCTS using WorldModel for rollout at depth D
+// Returns best action index
+int mcts_action(PolicyValueNet& net, WorldModel& wm,
+                const array<float,STATE_DIM>& root_state,
+                const vector<int>& safe,
+                int n_sims, int depth, float c_puct, float gamma) {
+    MCTSNode root;
+    auto [root_probs, root_v] = net.forward(root_state);
+    root.prior = root_probs;
+
+    for(int sim=0;sim<n_sims;sim++){
+        // Traverse depth steps using world model
+        array<float,STATE_DIM> s = root_state;
+        float cumulative_discount = 1.f;
+        float total_value = 0.f;
+        bool dead = false;
+
+        // Track actions taken at each depth level (only first level affects root)
+        int first_action = root.select(c_puct);
+
+        // Mask unsafe actions at root
+        if(!safe.empty()){
+            if(find(safe.begin(),safe.end(),first_action)==safe.end()){
+                // Reselect from safe actions using prior
+                first_action=safe[0];
+                float best_p=root.prior[first_action];
+                for(int a:safe) if(root.prior[a]>best_p){best_p=root.prior[a];first_action=a;}
+            }
+        }
+
+        // Rollout from root using world model
+        int action_at_root = first_action;
+        for(int d=0;d<depth&&!dead;d++){
+            int act = (d==0) ? action_at_root : [&](){
+                auto [p,v]=net.forward(s);
+                int ba=0; for(int a=1;a<N_ACTIONS;a++) if(p[a]>p[ba]) ba=a;
+                return ba;
+            }();
+
+            auto pred = wm.forward(s, act);
+
+            // Value at this step
+            float step_value;
+            if(pred.death_prob > 0.7f){
+                step_value = -1.f; dead = true;
+            } else {
+                step_value = pred.food_prob*0.5f - pred.space_loss_prob*0.2f - pred.death_prob*0.5f;
+                s = pred.next_state;
+            }
+            total_value += cumulative_discount * step_value;
+            cumulative_discount *= gamma;
+        }
+
+        // Bootstrap leaf value
+        if(!dead){
+            auto [lp,lv] = net.forward(s);
+            total_value += cumulative_discount * lv;
+        }
+
+        // Backprop to root
+        root.q_sum[action_at_root] += total_value;
+        root.visits[action_at_root]++;
+        root.total_visits++;
+    }
+
+    // Select most visited action (robust to Q-value noise)
+    int best=0;
+    if(!safe.empty()){
+        best=safe[0];
+        for(int a:safe) if(root.visits[a]>root.visits[best]) best=a;
+    } else {
+        for(int a=1;a<N_ACTIONS;a++) if(root.visits[a]>root.visits[best]) best=a;
+    }
+    return best;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// §7c — NOVELTY ARCHIVE (behavioral diversity, anti-collapse)
+// ════════════════════════════════════════════════════════════════════════════
+struct NoveltyArchive {
+    struct BD { float x, y; };   // behavioral descriptor (food_eff, surv_rate)
+    vector<BD> archive;
+    static const int MAX_SIZE = 2000;
+    static const int K_NEAREST = 5;
+
+    float novelty(float x, float y) const {
+        if(archive.empty()) return 1.f;
+        vector<float> dists;
+        dists.reserve(archive.size());
+        for(auto& b:archive) dists.push_back(hypotf(x-b.x, y-b.y));
+        sort(dists.begin(), dists.end());
+        float sum=0.f;
+        int k=min(K_NEAREST,(int)dists.size());
+        for(int i=0;i<k;i++) sum+=dists[i];
+        return sum/k;
+    }
+
+    void add(float x, float y) {
+        archive.push_back({x,y});
+        if((int)archive.size()>MAX_SIZE)
+            archive.erase(archive.begin());
+    }
+};
 
 // ════════════════════════════════════════════════════════════════════════════
 // §8 — MAP-ELITES ARCHIVE
@@ -1008,6 +1234,7 @@ static const int POP_SIZE = 16;
 struct Population {
     array<Agent, POP_SIZE> agents;
     MAPElites archive;
+    NoveltyArchive novelty_archive;
     mt19937 rng;
     int global_episode = 0;
 
@@ -1115,56 +1342,70 @@ float eval_agent(PolicyValueNet& net, int board, int max_steps, uint32_t seed, i
 // §11 — MODE: evo_train
 // ════════════════════════════════════════════════════════════════════════════
 void mode_evo_train(int argc, char** argv) {
-    int pop_size    = get_arg_i(argc,argv,"pop",POP_SIZE);
-    int episodes    = get_arg_i(argc,argv,"episodes",50000);
-    int board       = get_arg_i(argc,argv,"board",20);
-    int max_steps   = get_arg_i(argc,argv,"max_steps",400);
-    int hidden      = get_arg_i(argc,argv,"hidden",128);
-    int traj_len    = get_arg_i(argc,argv,"traj_len",32);
-    int pbt_every   = get_arg_i(argc,argv,"pbt_every",500);
-    int eval_every  = get_arg_i(argc,argv,"eval_every",1000);
-    int eval_eps    = get_arg_i(argc,argv,"eval_eps",20);
-    int log_every   = get_arg_i(argc,argv,"log_every",100);
-    int seed        = get_arg_i(argc,argv,"seed",42);
-    string out_dir  = get_arg(argc,argv,"out_dir","models/evo");
+    int pop_size     = get_arg_i(argc,argv,"pop",POP_SIZE);
+    int episodes     = get_arg_i(argc,argv,"episodes",50000);
+    int board        = get_arg_i(argc,argv,"board",20);
+    int max_steps    = get_arg_i(argc,argv,"max_steps",400);
+    int hidden       = get_arg_i(argc,argv,"hidden",128);
+    int traj_len     = get_arg_i(argc,argv,"traj_len",32);
+    int pbt_every    = get_arg_i(argc,argv,"pbt_every",500);
+    int eval_every   = get_arg_i(argc,argv,"eval_every",1000);
+    int eval_eps     = get_arg_i(argc,argv,"eval_eps",20);
+    int log_every    = get_arg_i(argc,argv,"log_every",100);
+    int seed         = get_arg_i(argc,argv,"seed",42);
+    int selfplay_start = get_arg_i(argc,argv,"selfplay_start",5000); // ep to start self-play
+    float selfplay_ratio = (float)get_arg_d(argc,argv,"selfplay_ratio",0.5); // fraction of opponents from population
+    string out_dir   = get_arg(argc,argv,"out_dir","models/evo");
 
-    // Create output directory
     system(("mkdir -p " + out_dir).c_str());
 
     cerr << "╔══════════════════════════════════════════════╗\n";
-    cerr << "║  snake_evo — Population-Based Training       ║\n";
+    cerr << "║  snake_evo — Population-Based Training v2    ║\n";
     cerr << "╠══════════════════════════════════════════════╣\n";
     cerr << "║  pop=" << pop_size << " episodes=" << episodes << " hidden=" << hidden << "\n";
-    cerr << "║  board=" << board << " max_steps=" << max_steps << " traj_len=" << traj_len << "\n";
+    cerr << "║  board=" << board << " state_dim=" << STATE_DIM << " selfplay_start=" << selfplay_start << "\n";
     cerr << "╚══════════════════════════════════════════════╝\n";
 
     Population pop((uint32_t)seed, hidden);
-    // If pop_size < POP_SIZE, only use first pop_size agents
     int actual_pop = min(pop_size, POP_SIZE);
 
-    // Per-agent environments (each has its own episode state)
     vector<SnakeEnv> envs;
     for (int i=0;i<actual_pop;i++) envs.emplace_back(board,max_steps,(uint32_t)(seed+i+1));
 
-    // Stats
-    array<double,POP_SIZE> ep_rewards{};
-    array<int,POP_SIZE> ep_counts{};
     float best_eval = -1e9f;
     string best_path = out_dir+"/best.evo";
-
     auto t_start = chrono::steady_clock::now();
+
+    // Training journal (CSV for analysis)
+    string journal_path = out_dir+"/train_log.csv";
+    ofstream journal(journal_path);
+    if(journal) journal << "ep,agent,fitness,food_eff,surv_rate,archive_cells,mode\n";
 
     for (int ep=0; ep<episodes; ep++) {
         int agent_idx = ep % actual_pop;
         Agent& agent = pop.agents[agent_idx];
         SnakeEnv& env = envs[agent_idx];
 
-        // Collect trajectory
-        Trajectory traj = collect_trajectory(agent.net, env, traj_len, pop.rng, 0.f);
+        // Curriculum: select opponents
+        // Phase 1 (ep < selfplay_start): all heuristic
+        // Phase 2 (ep >= selfplay_start): selfplay_ratio of opponents from archive
+        vector<PolicyValueNet*> opponent_nets;
+        bool use_selfplay = (ep >= selfplay_start && pop.archive.n_occupied > 0);
+        if(use_selfplay){
+            int n_selfplay = max(1, (int)((N_AGENTS-1)*selfplay_ratio));
+            for(int i=0;i<N_AGENTS-1;i++){
+                if(i < n_selfplay){
+                    const PolicyValueNet* opp = pop.archive.sample_random(pop.rng);
+                    opponent_nets.push_back(const_cast<PolicyValueNet*>(opp));
+                } else {
+                    opponent_nets.push_back(nullptr); // nullptr = heuristic
+                }
+            }
+        }
 
-        // Compute food efficiency + survival rate for this trajectory segment
-        float food_eff = (float)traj.foods_eaten / max(1,traj.alive_steps);
-        float surv_rate = (float)traj.alive_steps / max_steps;
+        // Collect trajectory
+        const vector<PolicyValueNet*>* opp_ptr = use_selfplay ? &opponent_nets : nullptr;
+        Trajectory traj = collect_trajectory(agent.net, env, traj_len, pop.rng, 0.f, opp_ptr);
 
         // A2C update
         A2CStats stats = update_agent(agent.net, agent.wm, traj,
@@ -1174,13 +1415,25 @@ void mode_evo_train(int argc, char** argv) {
 
         // Update agent stats
         float ep_r=0.f; for(auto& s:traj.steps) ep_r+=s.reward;
+        float food_eff = (float)traj.foods_eaten / max(1,traj.alive_steps);
+        float surv_rate = (float)traj.alive_steps / max_steps;
         agent.update_stats(ep_r, food_eff, surv_rate);
-        ep_rewards[agent_idx]+=ep_r;
-        ep_counts[agent_idx]++;
 
-        // Try insert into MAP-Elites
-        float fit = traj.foods_eaten + 0.1f*surv_rate;
+        // Novelty score + MAP-Elites insert
+        float novelty = pop.novelty_archive.novelty(food_eff, surv_rate);
+        pop.novelty_archive.add(food_eff, surv_rate);
+        // Fitness = food + survival + novelty bonus
+        float fit = traj.foods_eaten + 0.1f*surv_rate + 0.05f*novelty;
         pop.archive.try_insert(agent.net, fit, food_eff, surv_rate);
+
+        // Write to journal
+        if(journal){
+            string mode_str = use_selfplay ? "selfplay" : "heuristic";
+            journal << (ep+1) << "," << agent_idx << ","
+                    << fixed << setprecision(4) << fit << ","
+                    << food_eff << "," << surv_rate << ","
+                    << pop.archive.n_occupied << "," << mode_str << "\n";
+        }
 
         // PBT step
         if ((ep+1) % pbt_every == 0) {
@@ -1432,26 +1685,165 @@ void mode_evo_archive(int argc, char** argv) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// §16 — MAIN
+// §16 — MODE: evo_mcts (play with MCTS search at test time)
+// ════════════════════════════════════════════════════════════════════════════
+void mode_evo_mcts(int argc, char** argv) {
+    if (argc < 3) { cerr << "Usage: snake_evo evo_mcts model.evo [--episodes=50] [--sims=50]\n"; return; }
+    string model_path = argv[2];
+    int episodes  = get_arg_i(argc,argv,"episodes",50);
+    int sims      = get_arg_i(argc,argv,"sims",50);
+    int depth     = get_arg_i(argc,argv,"depth",3);
+    int board     = get_arg_i(argc,argv,"board",20);
+    int max_steps = get_arg_i(argc,argv,"max_steps",400);
+    int seed      = get_arg_i(argc,argv,"seed",42);
+
+    mt19937 rng((uint32_t)seed);
+    Agent agent; agent.net=PolicyValueNet(STATE_DIM,128,rng); agent.wm=WorldModel(STATE_DIM,128,rng);
+    if(!load_agent(agent,model_path)){cerr<<"Failed: "<<model_path<<"\n";return;}
+
+    cerr << "MCTS eval: sims=" << sims << " depth=" << depth << " episodes=" << episodes << "\n";
+
+    double mcts_r=0, policy_r=0;
+    for(int ep=0;ep<episodes;ep++){
+        // MCTS run
+        {
+            SnakeEnv e(board,max_steps,(uint32_t)(seed+ep+1));
+            while(e.alive){
+                auto s=e.encode_state_for(e.ego);
+                auto safe=e.safe_actions_for(e.ego);
+                int a=mcts_action(agent.net,agent.wm,s,safe,sims,depth,1.5f,0.97f);
+                Pos hd=e.snakes[e.ego].front();Pos fd=e.nearest_food(hd);
+                int db=abs(fd.r-hd.r)+abs(fd.c-hd.c);int sb=e.flood_fill_for(e.ego,hd);
+                array<int,N_AGENTS> acts{}; for(int i=0;i<N_AGENTS;i++) acts[i]=e.snakes[i].empty()?-1:(i==e.ego?a:e.heuristic_move(i));
+                array<bool,N_AGENTS> ate{},died{};array<int,N_AGENTS> killer{};
+                e.step_all(acts,ate,died,killer);
+                bool done;float r=reward_for_agent(e,e.ego,db,sb,ate,died,killer,done);
+                mcts_r+=r;if(done)e.alive=false;
+            }
+        }
+        // Policy-only run (baseline)
+        {
+            SnakeEnv e(board,max_steps,(uint32_t)(seed+ep+1));
+            while(e.alive){
+                auto s=e.encode_state_for(e.ego);
+                auto safe=e.safe_actions_for(e.ego);
+                int a=agent.net.masked_greedy(s,safe);
+                Pos hd=e.snakes[e.ego].front();Pos fd=e.nearest_food(hd);
+                int db=abs(fd.r-hd.r)+abs(fd.c-hd.c);int sb=e.flood_fill_for(e.ego,hd);
+                array<int,N_AGENTS> acts{}; for(int i=0;i<N_AGENTS;i++) acts[i]=e.snakes[i].empty()?-1:(i==e.ego?a:e.heuristic_move(i));
+                array<bool,N_AGENTS> ate{},died{};array<int,N_AGENTS> killer{};
+                e.step_all(acts,ate,died,killer);
+                bool done;float r=reward_for_agent(e,e.ego,db,sb,ate,died,killer,done);
+                policy_r+=r;if(done)e.alive=false;
+            }
+        }
+    }
+    cout << fixed << setprecision(2);
+    cout << "MCTS_REWARD="   << mcts_r/episodes   << "\n";
+    cout << "POLICY_REWARD=" << policy_r/episodes << "\n";
+    cout << "MCTS_GAIN="     << (mcts_r-policy_r)/max(1.0,abs(policy_r))*100.0 << "%\n";
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// §17 — MODE: evo_benchmark (compare vs all existing models)
+// ════════════════════════════════════════════════════════════════════════════
+void mode_evo_benchmark(int argc, char** argv) {
+    if (argc < 3) { cerr << "Usage: snake_evo evo_benchmark model.evo [--episodes=100]\n"; return; }
+    string model_path = argv[2];
+    int episodes  = get_arg_i(argc,argv,"episodes",100);
+    int board     = get_arg_i(argc,argv,"board",20);
+    int max_steps = get_arg_i(argc,argv,"max_steps",400);
+    int seed      = get_arg_i(argc,argv,"seed",42);
+
+    mt19937 rng((uint32_t)seed);
+    Agent agent; agent.net=PolicyValueNet(STATE_DIM,128,rng); agent.wm=WorldModel(STATE_DIM,128,rng);
+    if(!load_agent(agent,model_path)){cerr<<"Failed: "<<model_path<<"\n";return;}
+
+    // Run ego agent vs various opponent configurations
+    struct BenchResult { string name; double avg_r; int wins; int total; };
+    vector<BenchResult> results;
+
+    auto run_bench = [&](const string& name, auto action_fn) {
+        double total_r=0; int wins=0;
+        for(int ep=0;ep<episodes;ep++){
+            SnakeEnv e(board,max_steps,(uint32_t)(seed+ep+1));
+            double ep_r=0; bool ep_won=false;
+            while(e.alive){
+                auto s=e.encode_state_for(e.ego);
+                auto safe=e.safe_actions_for(e.ego);
+                int a=action_fn(s,safe,e);
+                Pos hd=e.snakes[e.ego].front();Pos fd=e.nearest_food(hd);
+                int db=abs(fd.r-hd.r)+abs(fd.c-hd.c);int sb=e.flood_fill_for(e.ego,hd);
+                array<int,N_AGENTS> acts{}; for(int i=0;i<N_AGENTS;i++) acts[i]=e.snakes[i].empty()?-1:(i==e.ego?a:e.heuristic_move(i));
+                array<bool,N_AGENTS> ate{},died{};array<int,N_AGENTS> killer{};
+                e.step_all(acts,ate,died,killer);
+                bool done;float r=reward_for_agent(e,e.ego,db,sb,ate,died,killer,done);
+                ep_r+=r;
+                // Check if ego is last survivor
+                int na=0;for(int i=0;i<N_AGENTS;i++)if(!e.snakes[i].empty())na++;
+                if(na<=1&&!e.snakes[e.ego].empty()) ep_won=true;
+                if(done)e.alive=false;
+            }
+            total_r+=ep_r; if(ep_won) wins++;
+        }
+        results.push_back({name, total_r/episodes, wins, episodes});
+    };
+
+    run_bench("A2C-policy", [&](auto& s, auto& safe, auto& e){
+        return agent.net.masked_greedy(s,safe);
+    });
+    run_bench("A2C-mcts20", [&](auto& s, auto& safe, auto& e){
+        return mcts_action(agent.net,agent.wm,s,safe,20,3,1.5f,0.97f);
+    });
+    run_bench("greedy-flood", [&](auto& s, auto& safe, auto& e){
+        return policy_greedy_flood(e);
+    });
+    run_bench("random", [&](auto& s, auto& safe, auto& e){
+        mt19937 r2(42);
+        return policy_random(e,r2);
+    });
+
+    // Print benchmark table
+    cout << fixed << setprecision(2);
+    cout << "╔═══════════════════════════════════════════╗\n";
+    // extract filename from path
+    string fname=model_path; auto sl=fname.rfind('/'); if(sl!=string::npos)fname=fname.substr(sl+1);
+    cout << "║  BENCHMARK: " << fname << "\n";
+    cout << "╠═══════════════════════════════════════════╣\n";
+    for(auto& r:results){
+        float wr=(float)r.wins/r.total;
+        cout << "║  " << left << setw(15) << r.name
+             << " avg_r=" << setw(8) << r.avg_r
+             << " win%=" << setw(5) << (int)(wr*100) << "\n";
+    }
+    cout << "╚═══════════════════════════════════════════╝\n";
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// §18 — MAIN
 // ════════════════════════════════════════════════════════════════════════════
 int main(int argc, char** argv) {
     if (argc < 2) {
-        cerr << "snake_evo — Evolution Engine\n";
+        cerr << "snake_evo — Evolution Engine v2.0\n";
         cerr << "Usage: snake_evo <mode> [args]\n";
         cerr << "Modes:\n";
-        cerr << "  evo_train   --pop=16 --episodes=50000 --out_dir=models/evo\n";
-        cerr << "  evo_eval    model.evo [--episodes=200]\n";
-        cerr << "  evo_duel    model_a.evo model_b.evo [--episodes=200]\n";
-        cerr << "  evo_infer   model.evo --state=f1,...,f27\n";
-        cerr << "  evo_archive --archive=models/evo/archive.map\n";
+        cerr << "  evo_train     --pop=16 --episodes=50000 --out_dir=models/evo\n";
+        cerr << "  evo_eval      model.evo [--episodes=200]\n";
+        cerr << "  evo_duel      model_a.evo model_b.evo [--episodes=200]\n";
+        cerr << "  evo_infer     model.evo --state=f1,...\n";
+        cerr << "  evo_mcts      model.evo [--sims=50] [--depth=3]\n";
+        cerr << "  evo_benchmark model.evo [--episodes=100]\n";
+        cerr << "  evo_archive   --archive=models/evo/archive.map\n";
         return 1;
     }
     string mode = argv[1];
-    if      (mode=="evo_train")   mode_evo_train(argc,argv);
-    else if (mode=="evo_eval")    mode_evo_eval(argc,argv);
-    else if (mode=="evo_duel")    mode_evo_duel(argc,argv);
-    else if (mode=="evo_infer")   mode_evo_infer(argc,argv);
-    else if (mode=="evo_archive") mode_evo_archive(argc,argv);
+    if      (mode=="evo_train")     mode_evo_train(argc,argv);
+    else if (mode=="evo_eval")      mode_evo_eval(argc,argv);
+    else if (mode=="evo_duel")      mode_evo_duel(argc,argv);
+    else if (mode=="evo_infer")     mode_evo_infer(argc,argv);
+    else if (mode=="evo_mcts")      mode_evo_mcts(argc,argv);
+    else if (mode=="evo_benchmark") mode_evo_benchmark(argc,argv);
+    else if (mode=="evo_archive")   mode_evo_archive(argc,argv);
     else { cerr << "Unknown mode: " << mode << "\n"; return 1; }
     return 0;
 }
