@@ -1189,6 +1189,8 @@ struct MAPElites {
     }
 };
 
+static const int POP_SIZE = 16;
+
 // ════════════════════════════════════════════════════════════════════════════
 // §9 — AGENT + POPULATION + PBT
 // ════════════════════════════════════════════════════════════════════════════
@@ -1229,7 +1231,68 @@ struct Agent {
     }
 };
 
-static const int POP_SIZE = 16;
+// ════════════════════════════════════════════════════════════════════════════
+// §9b — META-CONTROLLER (adaptive LR, entropy annealing, MCTS curriculum)
+// ════════════════════════════════════════════════════════════════════════════
+struct MetaController {
+    static const int HIST = 3;
+    struct AgentMeta {
+        float fitness_hist[HIST] = {};
+        int   hist_idx = 0;
+        int   plateau_count = 0;
+        bool  full = false;
+
+        void record(float fit) {
+            fitness_hist[hist_idx % HIST] = fit;
+            hist_idx++;
+            if (hist_idx >= HIST) full = true;
+        }
+        float trend() const {
+            if (!full) return 0.f;
+            float old_avg = 0.f, new_avg = 0.f;
+            for (int i = 0; i < HIST/2; i++) old_avg += fitness_hist[i];
+            for (int i = HIST/2; i < HIST; i++) new_avg += fitness_hist[i];
+            old_avg /= max(1, HIST/2);
+            new_avg /= max(1, HIST - HIST/2);
+            return new_avg - old_avg;
+        }
+    };
+    array<AgentMeta, POP_SIZE> meta;
+    int mcts_sims = 0;
+    float selfplay_ratio = 0.0f;
+
+    void record_fitness(int agent_id, float fit) {
+        meta[agent_id % POP_SIZE].record(fit);
+    }
+
+    void adapt_hyperparams(array<Agent, POP_SIZE>& agents, int actual_pop, mt19937& /*rng*/) {
+        for (int i = 0; i < actual_pop; i++) {
+            float t = meta[i].trend();
+            Agent& a = agents[i];
+            if (t > 0.01f) {
+                a.entropy_coef = clamp(a.entropy_coef * 0.97f, 1e-4f, 0.1f);
+                a.lr = clamp(a.lr * 1.02f, 1e-4f, 1e-2f);
+                meta[i].plateau_count = 0;
+            } else if (t < -0.005f) {
+                a.entropy_coef = clamp(a.entropy_coef * 1.10f, 1e-4f, 0.1f);
+                a.lr = clamp(a.lr * 0.92f, 1e-4f, 1e-2f);
+                meta[i].plateau_count++;
+            } else {
+                a.entropy_coef = clamp(a.entropy_coef * 1.03f, 1e-4f, 0.1f);
+                a.lr = clamp(a.lr * 0.98f, 1e-4f, 1e-2f);
+                meta[i].plateau_count++;
+            }
+        }
+    }
+
+    void update_curriculum(int archive_cells, int global_ep) {
+        if (global_ep < 5000) { selfplay_ratio = 0.f; return; }
+        if (archive_cells >= 80) { selfplay_ratio = 0.7f; mcts_sims = 20; }
+        else if (archive_cells >= 50) { selfplay_ratio = 0.5f; mcts_sims = 10; }
+        else if (archive_cells >= 20) { selfplay_ratio = 0.3f; mcts_sims = 0; }
+        else { selfplay_ratio = 0.1f; mcts_sims = 0; }
+    }
+};
 
 struct Population {
     array<Agent, POP_SIZE> agents;
@@ -1368,6 +1431,7 @@ void mode_evo_train(int argc, char** argv) {
 
     Population pop((uint32_t)seed, hidden);
     int actual_pop = min(pop_size, POP_SIZE);
+    MetaController meta_ctrl;
 
     vector<SnakeEnv> envs;
     for (int i=0;i<actual_pop;i++) envs.emplace_back(board,max_steps,(uint32_t)(seed+i+1));
@@ -1379,33 +1443,35 @@ void mode_evo_train(int argc, char** argv) {
     // Training journal (CSV for analysis)
     string journal_path = out_dir+"/train_log.csv";
     ofstream journal(journal_path);
-    if(journal) journal << "ep,agent,fitness,food_eff,surv_rate,archive_cells,mode\n";
+    if(journal) journal << "ep,agent,fitness,food_eff,surv_rate,archive_cells,mode,mcts_sims\n";
 
     for (int ep=0; ep<episodes; ep++) {
         int agent_idx = ep % actual_pop;
         Agent& agent = pop.agents[agent_idx];
         SnakeEnv& env = envs[agent_idx];
 
-        // Curriculum: select opponents
-        // Phase 1 (ep < selfplay_start): all heuristic
-        // Phase 2 (ep >= selfplay_start): selfplay_ratio of opponents from archive
+        // Meta-curriculum: auto-advance based on archive + episode count
+        meta_ctrl.update_curriculum(pop.archive.n_occupied, ep);
+
+        // Curriculum: select opponents from MAP-Elites archive
         vector<PolicyValueNet*> opponent_nets;
-        bool use_selfplay = (ep >= selfplay_start && pop.archive.n_occupied > 0);
+        bool use_selfplay = (meta_ctrl.selfplay_ratio > 0.f && pop.archive.n_occupied > 0);
         if(use_selfplay){
-            int n_selfplay = max(1, (int)((N_AGENTS-1)*selfplay_ratio));
+            int n_selfplay = max(1, (int)((N_AGENTS-1)*meta_ctrl.selfplay_ratio));
             for(int i=0;i<N_AGENTS-1;i++){
                 if(i < n_selfplay){
                     const PolicyValueNet* opp = pop.archive.sample_random(pop.rng);
                     opponent_nets.push_back(const_cast<PolicyValueNet*>(opp));
                 } else {
-                    opponent_nets.push_back(nullptr); // nullptr = heuristic
+                    opponent_nets.push_back(nullptr);
                 }
             }
         }
 
-        // Collect trajectory
+        // Collect trajectory (with MCTS if meta_ctrl prescribes it)
         const vector<PolicyValueNet*>* opp_ptr = use_selfplay ? &opponent_nets : nullptr;
-        Trajectory traj = collect_trajectory(agent.net, env, traj_len, pop.rng, 0.f, opp_ptr);
+        Trajectory traj = collect_trajectory(agent.net, env, traj_len, pop.rng, 0.f, opp_ptr,
+                                              &agent.wm, meta_ctrl.mcts_sims);
 
         // A2C update
         A2CStats stats = update_agent(agent.net, agent.wm, traj,
@@ -1425,6 +1491,7 @@ void mode_evo_train(int argc, char** argv) {
         // Fitness = food + survival + novelty bonus
         float fit = traj.foods_eaten + 0.1f*surv_rate + 0.05f*novelty;
         pop.archive.try_insert(agent.net, fit, food_eff, surv_rate);
+        meta_ctrl.record_fitness(agent_idx, fit);
 
         // Write to journal
         if(journal){
@@ -1432,13 +1499,17 @@ void mode_evo_train(int argc, char** argv) {
             journal << (ep+1) << "," << agent_idx << ","
                     << fixed << setprecision(4) << fit << ","
                     << food_eff << "," << surv_rate << ","
-                    << pop.archive.n_occupied << "," << mode_str << "\n";
+                    << pop.archive.n_occupied << "," << mode_str << ","
+                    << meta_ctrl.mcts_sims << "\n";
         }
 
-        // PBT step
+        // PBT step + meta adapt
         if ((ep+1) % pbt_every == 0) {
             pop.pbt_step();
-            cerr << "[PBT ep=" << (ep+1) << "] archive=" << pop.archive.n_occupied << "/100\n";
+            meta_ctrl.adapt_hyperparams(pop.agents, actual_pop, pop.rng);
+            cerr << "[PBT ep=" << (ep+1) << "] archive=" << pop.archive.n_occupied
+                 << "/100 mcts=" << meta_ctrl.mcts_sims
+                 << " selfplay=" << fixed << setprecision(2) << meta_ctrl.selfplay_ratio << "\n";
         }
 
         // Eval best agent
